@@ -8,6 +8,7 @@ import {
   getActiveProfileName,
   getCoaConfigStatus,
   loadCoaProfile,
+  pickField,
 } from "../../../src/services/config/coa-config.js";
 
 const SAMPLE = `[default]
@@ -186,5 +187,87 @@ describe("coa-config loader", () => {
     expect(getActiveProfileName()).toBe("default");
     vi.stubEnv("COALESCE_PROFILE", "MEDBASE");
     expect(getActiveProfileName()).toBe("MEDBASE");
+  });
+});
+
+describe("pickField", () => {
+  // pickField is the central env-vs-profile resolver — used by every
+  // diagnose_setup probe and by every coa_* tool that resolves credentials.
+  // Direct unit coverage protects the precedence rules from drift.
+
+  it("prefers the env value when both env and profile are present", () => {
+    expect(pickField("env-token", "profile-token", "default")).toEqual({
+      value: "env-token",
+      source: "env",
+    });
+  });
+
+  it("falls back to the profile value when env is undefined", () => {
+    expect(pickField(undefined, "profile-token", "MEDBASE")).toEqual({
+      value: "profile-token",
+      source: "profile:MEDBASE",
+    });
+  });
+
+  it("falls back to the profile value when env is empty string", () => {
+    expect(pickField("", "profile-token", "default")).toEqual({
+      value: "profile-token",
+      source: "profile:default",
+    });
+  });
+
+  it("treats whitespace-only env values as unset", () => {
+    expect(pickField("   ", "profile-token", "default")).toEqual({
+      value: "profile-token",
+      source: "profile:default",
+    });
+  });
+
+  it("treats whitespace-only profile values as unset", () => {
+    expect(pickField(undefined, "   ", "default")).toEqual({
+      value: undefined,
+      source: undefined,
+    });
+  });
+
+  it("returns undefined value+source when neither env nor profile is set", () => {
+    expect(pickField(undefined, undefined, "default")).toEqual({
+      value: undefined,
+      source: undefined,
+    });
+  });
+
+  it("trims surrounding whitespace from the resolved value", () => {
+    // The resolver guarantees a trimmed value to callers — they can interpolate
+    // straight into commands without re-trimming. Cover both source paths.
+    expect(pickField("  env-token  ", undefined, "default")).toEqual({
+      value: "env-token",
+      source: "env",
+    });
+    expect(pickField(undefined, "  profile-token  ", "default")).toEqual({
+      value: "profile-token",
+      source: "profile:default",
+    });
+  });
+
+  it("encodes the profile name into the source tag", () => {
+    // Lets diagnose_setup tell the user *which* profile a value came from
+    // when there are multiple — important for the multi-environment workflow.
+    expect(pickField(undefined, "x", "STAGING").source).toBe("profile:STAGING");
+    expect(pickField(undefined, "x", "PROD").source).toBe("profile:PROD");
+  });
+
+  it("does not coerce non-string values (env wins precedence is string-only by contract)", () => {
+    // pickField's signature is string|undefined; this guards against future
+    // callers passing through other shapes by accident — env is treated as
+    // present iff trimmed.length > 0.
+    expect(pickField("0", undefined, "default")).toEqual({
+      value: "0",
+      source: "env",
+    });
+    expect(pickField("false", undefined, "default")).toEqual({
+      value: "false",
+      source: "env",
+    });
   });
 });
