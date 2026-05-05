@@ -312,6 +312,7 @@ async function processInstruction(
       openQuestions.push(
         `No node named "${targetName}" found in the current plan. Available nodes: ${session.nodes.map((n) => n.name).join(", ") || "(none)"}.`
       );
+      action = "no_changes";
     }
     addHistory(session, instruction, action);
     return buildResult(session, action, changes, openQuestions, warnings);
@@ -329,6 +330,7 @@ async function processInstruction(
       action = "renamed";
     } else {
       openQuestions.push(`No node named "${oldName}" found in the current plan.`);
+      action = "no_changes";
     }
     addHistory(session, instruction, action);
     return buildResult(session, action, changes, openQuestions, warnings);
@@ -349,6 +351,7 @@ async function processInstruction(
       action = "updated_join";
     } else {
       openQuestions.push("No join node found in the current plan to update.");
+      action = "no_changes";
     }
     addHistory(session, instruction, action);
     return buildResult(session, action, changes, openQuestions, warnings);
@@ -368,6 +371,7 @@ async function processInstruction(
       action = "added_filter";
     } else {
       openQuestions.push("No nodes in the plan to add a filter to.");
+      action = "no_changes";
     }
     addHistory(session, instruction, action);
     return buildResult(session, action, changes, openQuestions, warnings);
@@ -391,6 +395,7 @@ async function processInstruction(
       action = "added_column";
     } else {
       openQuestions.push("No nodes in the plan to add a column to.");
+      action = "no_changes";
     }
     addHistory(session, instruction, action);
     return buildResult(session, action, changes, openQuestions, warnings);
@@ -410,16 +415,20 @@ async function processInstruction(
       if (idx >= 0) {
         targetNode.columns.splice(idx, 1);
         changes.push(`Removed column "${colName}" from node "${targetNode.name}".`);
+        action = "removed_column";
       } else {
+        // The instruction matched but the column isn't on the target — nothing
+        // was removed, so the action has to be "no_changes" rather than
+        // "removed_column". Otherwise an agent that branches on the action
+        // verb sees a successful removal that didn't happen.
         openQuestions.push(`Column "${colName}" not found on node "${targetNode.name}".`);
+        action = "no_changes";
       }
-      action = "removed_column";
     } else {
-      // Without an explicit branch, action stayed at the default `"updated"`
-      // and no openQuestion was pushed — the agent silently saw a "successful"
-      // result for an instruction that did nothing. Surface the empty-plan
-      // case the same way the add-column/add-filter branches do.
+      // Empty-plan case — surface an open question so the agent doesn't see a
+      // silent "successful" result for an instruction that did nothing.
       openQuestions.push("No nodes in the plan to remove a column from.");
+      action = "no_changes";
     }
     addHistory(session, instruction, action);
     return buildResult(session, action, changes, openQuestions, warnings);
