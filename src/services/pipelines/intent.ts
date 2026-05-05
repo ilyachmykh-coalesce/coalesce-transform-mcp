@@ -226,13 +226,14 @@ export async function buildPipelinePlanFromIntent(
 
         const locationName = entity.resolvedLocationName;
         if (!locationName) {
+          // One precondition (no location) → one warning + one openQuestion.
+          // Previously two consecutive `if (!locationName)` blocks pushed
+          // overlapping messages on every loop iteration, doubling agent
+          // output for the same fact.
           warnings.push(
             `Node "${entity.resolvedNodeName}" has no location name. ` +
             `Specify a locationName parameter or ensure the source node has a location assigned.`
           );
-        }
-
-        if (!locationName) {
           openQuestions.push(
             `Node "${entity.resolvedNodeName}" has no location assigned. ` +
             `Specify a locationName or assign a storage location to the source node before building the pipeline.`
