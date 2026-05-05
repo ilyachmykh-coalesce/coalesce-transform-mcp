@@ -125,4 +125,24 @@ describe("runCoa", () => {
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toBe("cwd-ok");
   });
+
+  it("returns the spawn error message verbatim when stderr was empty (no leading newline)", async () => {
+    // Force a spawn-time ENOENT by pointing PATH-mode resolution at a binary
+    // that does not exist. Node spawns the binary directly (not via Node), so
+    // the missing file fires `error` before any data lands on stderr.
+    const missingBinary = join(__dirname, "fixtures", "definitely-not-coa-fake-binary");
+    const result = await runCoa([], {
+      resolve: () => ({
+        binaryPath: missingBinary,
+        source: "path",
+        version: null,
+      }),
+    });
+    expect(result.exitCode).toBe(null);
+    expect(result.stdout).toBe("");
+    // Must not start with a stray "\n" — that prefix made the rendered tool
+    // output show a blank first line and confused error triage.
+    expect(result.stderr.startsWith("\n")).toBe(false);
+    expect(result.stderr.length).toBeGreaterThan(0);
+  });
 });
