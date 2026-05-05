@@ -414,6 +414,12 @@ async function processInstruction(
         openQuestions.push(`Column "${colName}" not found on node "${targetNode.name}".`);
       }
       action = "removed_column";
+    } else {
+      // Without an explicit branch, action stayed at the default `"updated"`
+      // and no openQuestion was pushed — the agent silently saw a "successful"
+      // result for an instruction that did nothing. Surface the empty-plan
+      // case the same way the add-column/add-filter branches do.
+      openQuestions.push("No nodes in the plan to remove a column from.");
     }
     addHistory(session, instruction, action);
     return buildResult(session, action, changes, openQuestions, warnings);

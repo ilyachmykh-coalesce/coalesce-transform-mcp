@@ -247,6 +247,23 @@ describe("Pipeline Workshop", () => {
       expect(node.columns).toContain("FULL_NAME");
     });
 
+    it("surfaces an open question when 'remove column' fires with an empty plan", async () => {
+      const client = setupMockClient();
+      const session = await openWorkshop(client as any, { workspaceID: "ws-1" });
+      sessionIDs.push(session.sessionID);
+
+      const result = await workshopInstruct(client as any, {
+        sessionID: session.sessionID,
+        instruction: "remove column TEMP_COL",
+      });
+
+      // Pre-fix the branch silently returned action="updated" with no signal —
+      // the agent had no way to tell the instruction did nothing.
+      expect(result.openQuestions.some((q) => q.includes("No nodes"))).toBe(true);
+      expect(result.changes).toHaveLength(0);
+      expect(result.currentPlan).toHaveLength(0);
+    });
+
     it("removes a column", async () => {
       const client = setupMockClient([
         { id: "n1", name: "CUSTOMERS", locationName: "RAW" },
