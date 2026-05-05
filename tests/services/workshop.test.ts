@@ -247,6 +247,132 @@ describe("Pipeline Workshop", () => {
       expect(node.columns).toContain("FULL_NAME");
     });
 
+    it("surfaces an open question when 'remove column' fires with an empty plan", async () => {
+      const client = setupMockClient();
+      const session = await openWorkshop(client as any, { workspaceID: "ws-1" });
+      sessionIDs.push(session.sessionID);
+
+      const result = await workshopInstruct(client as any, {
+        sessionID: session.sessionID,
+        instruction: "remove column TEMP_COL",
+      });
+
+      // Pre-fix the branch silently returned action="updated" with no signal —
+      // the agent had no way to tell the instruction did nothing. Pin the
+      // contract: empty-plan no-op must report action="no_changes" so an
+      // agent branching on the action verb doesn't mistake it for success.
+      expect(result.action).toBe("no_changes");
+      expect(result.openQuestions.some((q) => q.includes("No nodes"))).toBe(true);
+      expect(result.changes).toHaveLength(0);
+      expect(result.currentPlan).toHaveLength(0);
+    });
+
+    it("reports no_changes when 'remove column' targets a missing column", async () => {
+      const client = setupMockClient([
+        { id: "n1", name: "CUSTOMERS", locationName: "RAW" },
+      ]);
+      const session = await openWorkshop(client as any, { workspaceID: "ws-1" });
+      sessionIDs.push(session.sessionID);
+
+      await workshopInstruct(client as any, {
+        sessionID: session.sessionID,
+        instruction: "stage CUSTOMERS",
+      });
+
+      const result = await workshopInstruct(client as any, {
+        sessionID: session.sessionID,
+        instruction: "remove column DOES_NOT_EXIST",
+      });
+
+      // Pre-fix this branch returned action="removed_column" even though no
+      // column was removed — a structured lie about what happened.
+      expect(result.action).toBe("no_changes");
+      expect(result.openQuestions.some((q) => q.includes("not found"))).toBe(true);
+      expect(result.changes).toHaveLength(0);
+    });
+
+    it("reports no_changes when 'remove' targets a missing node", async () => {
+      const client = setupMockClient();
+      const session = await openWorkshop(client as any, { workspaceID: "ws-1" });
+      sessionIDs.push(session.sessionID);
+
+      const result = await workshopInstruct(client as any, {
+        sessionID: session.sessionID,
+        instruction: "remove STG_GHOST",
+      });
+
+      expect(result.action).toBe("no_changes");
+      expect(result.openQuestions.some((q) => q.includes("STG_GHOST"))).toBe(true);
+      expect(result.changes).toHaveLength(0);
+    });
+
+    it("reports no_changes when 'rename' targets a missing node", async () => {
+      const client = setupMockClient();
+      const session = await openWorkshop(client as any, { workspaceID: "ws-1" });
+      sessionIDs.push(session.sessionID);
+
+      const result = await workshopInstruct(client as any, {
+        sessionID: session.sessionID,
+        instruction: "rename STG_GHOST to STG_REAL",
+      });
+
+      expect(result.action).toBe("no_changes");
+      expect(result.openQuestions.some((q) => q.includes("STG_GHOST"))).toBe(true);
+      expect(result.changes).toHaveLength(0);
+    });
+
+    it("reports no_changes when 'change join key' fires with no join node", async () => {
+      const client = setupMockClient([
+        { id: "n1", name: "CUSTOMERS", locationName: "RAW" },
+      ]);
+      const session = await openWorkshop(client as any, { workspaceID: "ws-1" });
+      sessionIDs.push(session.sessionID);
+
+      await workshopInstruct(client as any, {
+        sessionID: session.sessionID,
+        instruction: "stage CUSTOMERS",
+      });
+
+      const result = await workshopInstruct(client as any, {
+        sessionID: session.sessionID,
+        instruction: "change the join key to ORDER_ID",
+      });
+
+      expect(result.action).toBe("no_changes");
+      expect(result.openQuestions.some((q) => q.includes("join"))).toBe(true);
+      expect(result.changes).toHaveLength(0);
+    });
+
+    it("reports no_changes when 'add filter' fires with an empty plan", async () => {
+      const client = setupMockClient();
+      const session = await openWorkshop(client as any, { workspaceID: "ws-1" });
+      sessionIDs.push(session.sessionID);
+
+      const result = await workshopInstruct(client as any, {
+        sessionID: session.sessionID,
+        instruction: "add filter for IS_ACTIVE = true",
+      });
+
+      expect(result.action).toBe("no_changes");
+      expect(result.openQuestions.some((q) => q.includes("No nodes"))).toBe(true);
+      expect(result.changes).toHaveLength(0);
+    });
+
+    it("reports no_changes when 'add column' fires with an empty plan", async () => {
+      const client = setupMockClient();
+      const session = await openWorkshop(client as any, { workspaceID: "ws-1" });
+      sessionIDs.push(session.sessionID);
+
+      const result = await workshopInstruct(client as any, {
+        sessionID: session.sessionID,
+        instruction: "add column FULL_NAME",
+      });
+
+      expect(result.action).toBe("no_changes");
+      expect(result.openQuestions.some((q) => q.includes("No nodes"))).toBe(true);
+      expect(result.changes).toHaveLength(0);
+    });
+
     it("removes a column", async () => {
       const client = setupMockClient([
         { id: "n1", name: "CUSTOMERS", locationName: "RAW" },
