@@ -42,7 +42,7 @@
   },
   "license": "MIT",
   "dependencies": {
-    "@coalescesoftware/coa": "7.34.0-alpha.23.h90380751901e",
+    "@coalescesoftware/coa": "7.35.0-alpha.37.hc454c248d4be",
     "@modelcontextprotocol/sdk": "^1.29.0",
     "yaml": "^2.8.3",
     "zod": "^3.24.0"

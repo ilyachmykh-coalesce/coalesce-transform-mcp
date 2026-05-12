@@ -325,29 +325,14 @@ describe("runPreflight - SQL double-quoted ref", () => {
   });
 });
 
-describe("runPreflight - literal UNION ALL", () => {
-  it("warns on literal UNION ALL outside comments", () => {
+describe("runPreflight - literal UNION ALL (removed in v0.10)", () => {
+  // The SQL_LITERAL_UNION_ALL preflight warning was removed when COA 7.35 fixed
+  // the V2 parser's silent UNION ALL drop. Verify no warning fires on a body
+  // containing UNION ALL — the body is now fully preserved through render.
+  it("no longer flags literal UNION ALL (fixed in 7.35)", () => {
     withSql(
       "TARGET-U.sql",
       `SELECT 1\nUNION ALL\nSELECT 2\n`
-    );
-    const report = runPreflight(projectDir);
-    expect(report.warnings.map((w) => w.code)).toContain("SQL_LITERAL_UNION_ALL");
-  });
-
-  it("does not warn when UNION ALL appears only in a line comment", () => {
-    withSql(
-      "TARGET-NO-U.sql",
-      `SELECT 1 -- previously had UNION ALL here\n`
-    );
-    const report = runPreflight(projectDir);
-    expect(report.warnings.map((w) => w.code)).not.toContain("SQL_LITERAL_UNION_ALL");
-  });
-
-  it("does not warn when UNION ALL appears only in a block comment", () => {
-    withSql(
-      "TARGET-BLK.sql",
-      `SELECT 1 /* UNION ALL disabled */\n`
     );
     const report = runPreflight(projectDir);
     expect(report.warnings.map((w) => w.code)).not.toContain("SQL_LITERAL_UNION_ALL");
@@ -417,7 +402,7 @@ describe("runPreflight - scan truncation", () => {
   });
 });
 
-describe("detectV2Artifacts + V2_ALPHA_DETECTED", () => {
+describe("detectV2Artifacts + V2_DETECTED", () => {
   function withV2NodeType(name: string, version: number): void {
     const dir = join(projectDir, "nodeTypes", name);
     mkdirSync(dir, { recursive: true });
@@ -435,14 +420,14 @@ describe("detectV2Artifacts + V2_ALPHA_DETECTED", () => {
   it("returns a warning when .sql nodes exist", () => {
     withSql("TARGET-STG.sql", "SELECT 1");
     const issues = detectV2Artifacts(projectDir);
-    expect(codesOf(issues)).toEqual(["V2_ALPHA_DETECTED"]);
+    expect(codesOf(issues)).toEqual(["V2_DETECTED"]);
     expect(issues[0].message).toContain("1 `.sql` node");
   });
 
   it("returns a warning when fileVersion: 2 node types exist", () => {
     withV2NodeType("Stage-abc", 2);
     const issues = detectV2Artifacts(projectDir);
-    expect(codesOf(issues)).toEqual(["V2_ALPHA_DETECTED"]);
+    expect(codesOf(issues)).toEqual(["V2_DETECTED"]);
     expect(issues[0].message).toContain("1 `fileVersion: 2` node type");
   });
 
@@ -456,21 +441,21 @@ describe("detectV2Artifacts + V2_ALPHA_DETECTED", () => {
     withSql("A.sql", "SELECT 1");
     withSql("B.sql", "SELECT 2");
     const issues = detectV2Artifacts(projectDir);
-    const alpha = issues.find((i) => i.code === "V2_ALPHA_DETECTED");
-    expect(alpha?.message).toContain("1 `fileVersion: 2` node type");
-    expect(alpha?.message).toContain("2 `.sql` nodes");
-    expect(alpha?.message).toContain("coalesce://context/sql-node-v2-policy");
+    const detected = issues.find((i) => i.code === "V2_DETECTED");
+    expect(detected?.message).toContain("1 `fileVersion: 2` node type");
+    expect(detected?.message).toContain("2 `.sql` nodes");
+    expect(detected?.message).toContain("coalesce://context/sql-node-v2-policy");
   });
 
   it("is surfaced through runPreflight warnings", () => {
     withSql("TARGET-STG.sql", "SELECT 1");
     const report = runPreflight(projectDir);
-    expect(report.warnings.map((w) => w.code)).toContain("V2_ALPHA_DETECTED");
+    expect(report.warnings.map((w) => w.code)).toContain("V2_DETECTED");
   });
 
   it("is not surfaced for pure V1 projects", () => {
     const report = runPreflight(projectDir);
-    expect(report.warnings.map((w) => w.code)).not.toContain("V2_ALPHA_DETECTED");
+    expect(report.warnings.map((w) => w.code)).not.toContain("V2_DETECTED");
   });
 
   // When the `.sql` node scan hits MAX_SQL_FILES_SCANNED, `detectV2Artifacts`

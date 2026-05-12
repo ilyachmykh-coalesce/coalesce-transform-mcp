@@ -336,6 +336,181 @@ export async function coaDryRunRunHandler(
   );
 }
 
+// ---------- sources schemas ----------
+
+const SourcesProjectPathParam = z.object({
+  projectPath: z
+    .string()
+    .min(1, "projectPath must not be empty")
+    .describe(
+      "Absolute or relative path to the COA project root (the directory containing data.yml)."
+    ),
+});
+
+const SourcesProfileParam = z
+  .string()
+  .optional()
+  .describe(
+    "Profile name in ~/.coa/config used for the warehouse handshake on list/add. Falls back to the COALESCE_PROFILE env var, then to COA's own default (`[default]`)."
+  );
+
+export const SourcesListParams = SourcesProjectPathParam.extend({
+  location: z
+    .string()
+    .optional()
+    .describe(
+      "Storage-location name from locations.yml. When set, returns per-table detail (with `alreadyExists`) for that location. Mutually exclusive with `all`."
+    ),
+  all: z
+    .boolean()
+    .optional()
+    .describe(
+      "Return per-table detail for every location. Can produce large responses on big warehouses — prefer scoping by `location` when possible. Mutually exclusive with `location`."
+    ),
+  include: z
+    .string()
+    .optional()
+    .describe(
+      "Glob pattern (e.g. 'ORDER*') to filter the table list. Only meaningful when `location` or `all` is set."
+    ),
+  profile: SourcesProfileParam,
+})
+  .refine((p) => !(p.location && p.all), {
+    message: "Pass `location` or `all`, not both.",
+  });
+
+export const SourcesAddParams = SourcesProjectPathParam.extend({
+  location: z
+    .string()
+    .optional()
+    .describe(
+      "Storage-location name to scaffold from. Exactly one of `location` or `all` must be set."
+    ),
+  all: z
+    .boolean()
+    .optional()
+    .describe(
+      "Scaffold from every storage location. Exactly one of `all` or `location` must be set."
+    ),
+  include: z
+    .string()
+    .optional()
+    .describe("Glob pattern (e.g. 'ORDER*') to scope which tables are scaffolded."),
+  overwrite: z
+    .boolean()
+    .optional()
+    .describe(
+      "Re-import tables that already have source nodes. Without this, existing nodes are skipped."
+    ),
+  dryRun: z
+    .boolean()
+    .optional()
+    .describe(
+      "Report what would be scaffolded without writing files. Useful for previewing the diff before confirming the real write."
+    ),
+  profile: SourcesProfileParam,
+  confirmed: z
+    .boolean()
+    .optional()
+    .describe(
+      "Required to execute. When `dryRun` is true the operation is non-destructive, but the same gate applies for consistency — pass `confirmed: true` either way."
+    ),
+})
+  .refine(
+    (p) => (p.location ? 1 : 0) + (p.all ? 1 : 0) === 1,
+    { message: "Pass exactly one of `location` or `all`." }
+  );
+
+export const SourcesRemoveParams = SourcesProjectPathParam.extend({
+  location: z
+    .string()
+    .optional()
+    .describe("Storage-location name to remove sources from. Exactly one of `location` or `all` required."),
+  all: z
+    .boolean()
+    .optional()
+    .describe("Remove scaffolded source nodes from every location. Exactly one of `all` or `location` required."),
+  include: z
+    .string()
+    .optional()
+    .describe("Glob pattern (e.g. 'OLD_*') to narrow what gets removed."),
+  confirmed: z
+    .boolean()
+    .optional()
+    .describe("Required to execute. Removal deletes scaffolded YAML files from disk."),
+})
+  .refine(
+    (p) => (p.location ? 1 : 0) + (p.all ? 1 : 0) === 1,
+    { message: "Pass exactly one of `location` or `all`." }
+  );
+// Note: `coa sources remove` does not accept a `--profile` flag in 7.35
+// (errors with `unknown option '--profile'`), so we do not expose one here.
+// The CLI falls back to `[default]` in ~/.coa/config; if that diverges from the
+// agent's intended profile, the agent should temporarily set `[default]` or
+// wait for the CLI to be patched.
+
+// ---------- sources handlers ----------
+
+export async function coaSourcesListHandler(
+  params: z.infer<typeof SourcesListParams>,
+  runCoaFn: RunCoaFn = runCoa
+): Promise<CoaToolResult> {
+  return withProjectPath(
+    params,
+    (raw) => ["--json", "sources", "list", "--dir", raw],
+    async (cwd) => {
+      const args = ["--json", "sources", "list", "--dir", cwd];
+      pushIf(args, "--location", params.location);
+      if (params.all) args.push("--all");
+      pushIf(args, "--include", params.include);
+      pushIf(args, "--profile", resolveProfile(params.profile));
+      const result = await runCoaFn(args, { cwd, parseJson: true });
+      return buildResult(args, result);
+    },
+  );
+}
+
+export async function coaSourcesAddHandler(
+  params: z.infer<typeof SourcesAddParams>,
+  runCoaFn: RunCoaFn = runCoa
+): Promise<CoaToolResult> {
+  return withProjectPath(
+    params,
+    (raw) => ["--json", "sources", "add", "--dir", raw],
+    async (cwd) => {
+      const args = ["--json", "sources", "add", "--dir", cwd];
+      pushIf(args, "--location", params.location);
+      if (params.all) args.push("--all");
+      pushIf(args, "--include", params.include);
+      if (params.overwrite) args.push("--overwrite");
+      if (params.dryRun) args.push("--dry-run");
+      pushIf(args, "--profile", resolveProfile(params.profile));
+      const result = await runCoaFn(args, { cwd, parseJson: true });
+      return buildResult(args, result);
+    },
+  );
+}
+
+export async function coaSourcesRemoveHandler(
+  params: z.infer<typeof SourcesRemoveParams>,
+  runCoaFn: RunCoaFn = runCoa
+): Promise<CoaToolResult> {
+  return withProjectPath(
+    params,
+    (raw) => ["--json", "sources", "remove", "--dir", raw, "--yes"],
+    async (cwd) => {
+      // Always pass --yes: non-TTY runs skip confirmation anyway, and MCP
+      // gates confirmation at the tool layer via `confirmed`.
+      const args = ["--json", "sources", "remove", "--dir", cwd, "--yes"];
+      pushIf(args, "--location", params.location);
+      if (params.all) args.push("--all");
+      pushIf(args, "--include", params.include);
+      const result = await runCoaFn(args, { cwd, parseJson: true });
+      return buildResult(args, result);
+    },
+  );
+}
+
 const DescribeParams = z.object({
   topic: z
     .string()
@@ -399,12 +574,6 @@ const ExecuteSelectorParams = SelectorParams.extend({
     .describe(
       "Set to true after the user explicitly confirms. Without this, the tool returns a STOP_AND_CONFIRM response instead of executing."
     ),
-  v2Acknowledged: z
-    .boolean()
-    .optional()
-    .describe(
-      "Required when the project contains V2 artifacts (fileVersion: 2 node types or .sql nodes). V2 is alpha — set to true only AFTER telling the user V2 is alpha, surfacing the known rough edges, and getting explicit confirmation. See coalesce://context/sql-node-v2-policy."
-    ),
 });
 
 function attachPreflightWarnings(
@@ -417,42 +586,6 @@ function attachPreflightWarnings(
 
 function runOrThrow(report: PreflightReport): void {
   if (report.errors.length > 0) throw new CoaPreflightError(report);
-}
-
-/**
- * Block execution when preflight detected V2 artifacts OR could not rule them
- * out, and the agent did not pass `v2Acknowledged: true`. Promotes the
- * advisory V2_ALPHA_DETECTED / V2_SCAN_FAILED warnings into a hard error
- * (V2_ALPHA_NOT_ACKNOWLEDGED) so `coa_create` / `coa_run` do not silently
- * execute against a potentially-alpha project after a warning the model may
- * have ignored.
- *
- * V2_SCAN_FAILED counts as "potentially V2" on purpose — an unreadable
- * `nodes/` subtree or `nodeTypes/` dir could hide V2 artifacts, and a
- * partial-scan pass that looks clean must not bypass the guard.
- */
-function assertV2Acknowledged(
-  report: PreflightReport,
-  v2Acknowledged: boolean | undefined
-): void {
-  if (v2Acknowledged) return;
-  const trigger = report.warnings.find(
-    (w) => w.code === "V2_ALPHA_DETECTED" || w.code === "V2_SCAN_FAILED"
-  );
-  if (!trigger) return;
-  const retryHint =
-    "Tell the user V2 is alpha, surface the known rough edges, get explicit confirmation, then retry with v2Acknowledged: true.";
-  throw new CoaPreflightError({
-    errors: [
-      {
-        level: "error",
-        code: "V2_ALPHA_NOT_ACKNOWLEDGED",
-        message: `${trigger.message} ${retryHint}`,
-        path: trigger.path,
-      },
-    ],
-    warnings: report.warnings.filter((w) => w !== trigger),
-  });
 }
 
 export async function coaCreateHandler(
@@ -468,7 +601,9 @@ export async function coaCreateHandler(
         selectors: [params.include, params.exclude],
       });
       runOrThrow(report);
-      assertV2Acknowledged(report, params.v2Acknowledged);
+      // V2 hard guard removed in v0.10 (COA 7.35). Annotation sync (CD-16972)
+      // and UNION ALL handling shipped, closing the two biggest V2 risks. The
+      // V2_DETECTED preflight warning still attaches for context.
       const args = ["create", "--dir", cwd];
       pushIf(args, "--workspace", params.workspace);
       pushIf(args, "--include", params.include);
@@ -492,7 +627,9 @@ export async function coaRunHandler(
         selectors: [params.include, params.exclude],
       });
       runOrThrow(report);
-      assertV2Acknowledged(report, params.v2Acknowledged);
+      // V2 hard guard removed in v0.10 (COA 7.35). Annotation sync (CD-16972)
+      // and UNION ALL handling shipped, closing the two biggest V2 risks. The
+      // V2_DETECTED preflight warning still attaches for context.
       const args = ["run", "--dir", cwd];
       pushIf(args, "--workspace", params.workspace);
       pushIf(args, "--include", params.include);
@@ -519,12 +656,6 @@ const PlanParams = ProjectPathParam.merge(CloudAuthParams).extend({
     .boolean()
     .optional()
     .describe("Enable coa's plan cache. Coalesce recommends leaving this off unless plan generation is slow."),
-  v2Acknowledged: z
-    .boolean()
-    .optional()
-    .describe(
-      "Required when the project contains V2 artifacts. A plan built from V2 sources is alpha-contaminated by construction — the guard fires here as well as on create/run. See coalesce://context/sql-node-v2-policy."
-    ),
 });
 
 export async function coaPlanHandler(
@@ -537,7 +668,9 @@ export async function coaPlanHandler(
     async (cwd) => {
       const report = runPreflight(cwd, {});
       runOrThrow(report);
-      assertV2Acknowledged(report, params.v2Acknowledged);
+      // V2 hard guard removed in v0.10 (COA 7.35). Annotation sync (CD-16972)
+      // and UNION ALL handling shipped, closing the two biggest V2 risks. The
+      // V2_DETECTED preflight warning still attaches for context.
       const args = [
         "plan",
         "--dir",
@@ -700,7 +833,7 @@ export function defineCoaTools(server: McpServer): ToolDefinition[] {
       {
         title: "COA Dry Run Create (DDL preview)",
         description:
-          "Preview the DDL that `coa create` would execute, without hitting the warehouse. Forces --dry-run --verbose.\n\nRuns entirely offline against local project files — no Coalesce cloud authentication or API calls. `coa create` (and `coa run`) are the offline local-dev commands; do not confuse with the scheduler-aware `coa deploy` / `coa plan` / `coa refresh` which target cloud environments.\n\nOUTPUT SHAPE (CD-16959+): dry-run reports pass/fail for every selected node rather than stopping at the first template error. Scan the full stdout — a non-zero exit code means one or more nodes failed, but successful nodes still render their generated SQL above/below the failures. Do not assume early output implies all-clear.\n\nCheck the stdout: table names should resolve (not blank), column types should not be UNKNOWN (indicates broken ref() targets), and SQL should look correct.\n\nDOES NOT enforce the V2 acknowledgement guard that coa_create / coa_run / coa_plan apply, because dry-run runs the SQL generator offline and never touches the warehouse — there's no destructive surface to gate on. If an agent ran into the V2 hard guard on coa_create, dry-run is a useful diagnostic step but a green dry-run does NOT imply V2 alpha is safe to acknowledge for the destructive command.\n\nLIMITATION: dry-run only exercises the SQL generator. It does NOT validate that referenced columns or types exist in the actual warehouse — a dry-run can succeed with column references that will fail at run-time with 'invalid identifier'. Use cortex or another Snowflake-capable MCP to confirm the schema when that matters.\n\nArgs:\n  - projectPath (string, required)\n  - workspace (string, optional)\n  - include / exclude (string, optional): Node selector\n\nReturns:\n  { command, exitCode, stdout, stderr, coaVersion }",
+          "Preview the DDL that `coa create` would execute, without hitting the warehouse. Forces --dry-run --verbose.\n\nRuns entirely offline against local project files — no Coalesce cloud authentication or API calls. `coa create` (and `coa run`) are the offline local-dev commands; do not confuse with the scheduler-aware `coa deploy` / `coa plan` / `coa refresh` which target cloud environments.\n\nOUTPUT SHAPE (CD-16959+): dry-run reports pass/fail for every selected node rather than stopping at the first template error. Scan the full stdout — a non-zero exit code means one or more nodes failed, but successful nodes still render their generated SQL above/below the failures. Do not assume early output implies all-clear.\n\nCheck the stdout: table names should resolve (not blank), column types should not be UNKNOWN (indicates broken ref() targets), and SQL should look correct. For V2 nodes specifically, watch for `CREATE TABLE ... AS SELECT WHERE 1=0` with zero columns — this means the SELECT has a parse error and the dry-run reports success despite producing broken DDL. See `coalesce://context/sql-node-v2-policy`.\n\nLIMITATION: dry-run only exercises the SQL generator. It does NOT validate that referenced columns or types exist in the actual warehouse — a dry-run can succeed with column references that will fail at run-time with 'invalid identifier'. Use cortex or another Snowflake-capable MCP to confirm the schema when that matters.\n\nArgs:\n  - projectPath (string, required)\n  - workspace (string, optional)\n  - include / exclude (string, optional): Node selector\n\nReturns:\n  { command, exitCode, stdout, stderr, coaVersion }",
         inputSchema: DryRunParams,
         annotations: READ_ONLY_LOCAL_ANNOTATIONS,
       },
@@ -716,7 +849,7 @@ export function defineCoaTools(server: McpServer): ToolDefinition[] {
       {
         title: "COA Dry Run Run (DML preview)",
         description:
-          "Preview the DML that `coa run` would execute, without hitting the warehouse. Forces --dry-run --verbose.\n\nRuns entirely offline against local project files — no Coalesce cloud authentication or API calls. `coa run` (and `coa create`) are the offline local-dev commands; do not confuse with the scheduler-aware `coa deploy` / `coa plan` / `coa refresh` which target cloud environments.\n\nOUTPUT SHAPE (CD-16959+): dry-run reports pass/fail for every selected node rather than stopping at the first template error. Scan the full stdout — a non-zero exit code means one or more nodes failed, but successful nodes still render their generated SQL above/below the failures.\n\nDOES NOT enforce the V2 acknowledgement guard that coa_create / coa_run / coa_plan apply, because dry-run runs the SQL generator offline and never touches the warehouse — there's no destructive surface to gate on. If an agent ran into the V2 hard guard on coa_run, dry-run is a useful diagnostic step but a green dry-run does NOT imply V2 alpha is safe to acknowledge for the destructive command.\n\nLIMITATION: dry-run only exercises the SQL generator. It does NOT validate that referenced columns or types exist in the actual warehouse — a dry-run can succeed with column references that will fail at run-time with 'invalid identifier'. Use cortex or another Snowflake-capable MCP to confirm the schema when that matters.\n\nArgs:\n  - projectPath (string, required)\n  - workspace (string, optional)\n  - include / exclude (string, optional): Node selector\n\nReturns:\n  { command, exitCode, stdout, stderr, coaVersion }",
+          "Preview the DML that `coa run` would execute, without hitting the warehouse. Forces --dry-run --verbose.\n\nRuns entirely offline against local project files — no Coalesce cloud authentication or API calls. `coa run` (and `coa create`) are the offline local-dev commands; do not confuse with the scheduler-aware `coa deploy` / `coa plan` / `coa refresh` which target cloud environments.\n\nOUTPUT SHAPE (CD-16959+): dry-run reports pass/fail for every selected node rather than stopping at the first template error. Scan the full stdout — a non-zero exit code means one or more nodes failed, but successful nodes still render their generated SQL above/below the failures.\n\nLIMITATION: dry-run only exercises the SQL generator. It does NOT validate that referenced columns or types exist in the actual warehouse — a dry-run can succeed with column references that will fail at run-time with 'invalid identifier'. Use cortex or another Snowflake-capable MCP to confirm the schema when that matters.\n\nArgs:\n  - projectPath (string, required)\n  - workspace (string, optional)\n  - include / exclude (string, optional): Node selector\n\nReturns:\n  { command, exitCode, stdout, stderr, coaVersion }",
         inputSchema: DryRunParams,
         annotations: READ_ONLY_LOCAL_ANNOTATIONS,
       },
@@ -729,11 +862,11 @@ export function defineCoaTools(server: McpServer): ToolDefinition[] {
       {
         title: "COA Create (DDL)",
         description:
-          "Execute `coa create` — runs DDL (CREATE/REPLACE) for the selected nodes against the configured warehouse.\n\nDESTRUCTIVE: modifies warehouse schema. Requires confirmed=true after explicit user approval.\n\nPre-flight checks run before execution (double-quoted refs, missing workspaces.yml, bad selector patterns). Errors block execution; warnings are returned alongside the result.\n\nV2 HARD GUARD: if the project contains V2 artifacts (fileVersion: 2 node types or .sql nodes), the tool refuses to execute unless `v2Acknowledged: true` is passed. V2 is alpha — set this flag ONLY after telling the user V2 is alpha, surfacing the known rough edges, and getting explicit confirmation. See coalesce://context/sql-node-v2-policy.\n\nArgs:\n  - projectPath (string, required)\n  - workspace, include, exclude (optional)\n  - confirmed (boolean): must be true to execute\n  - v2Acknowledged (boolean, optional): required when V2 artifacts are detected\n\nReturns:\n  { command, exitCode, stdout, stderr, preflightWarnings?, coaVersion }",
+          "Execute `coa create` — runs DDL (CREATE/REPLACE) for the selected nodes against the configured warehouse.\n\nDESTRUCTIVE: modifies warehouse schema. Requires confirmed=true after explicit user approval.\n\nPre-flight checks run before execution (double-quoted refs, missing workspaces.yml, bad selector patterns). Errors block execution; warnings are returned alongside the result.\n\nV2 NOTICE: when the project contains V2 artifacts (fileVersion: 2 node types or .sql nodes), a `V2_DETECTED` preflight warning attaches to the result. Execution is no longer blocked — annotation sync (CD-16972) and UNION ALL shipped in COA 7.35 closed the biggest V2 risks. Two rough edges remain: `coa validate` false positives on aliased columns, and zero-column CTAS when a SELECT has a parse error. See `coalesce://context/sql-node-v2-policy`.\n\nArgs:\n  - projectPath (string, required)\n  - workspace, include, exclude (optional)\n  - confirmed (boolean): must be true to execute\n\nReturns:\n  { command, exitCode, stdout, stderr, preflightWarnings?, coaVersion }",
         inputSchema: ExecuteSelectorParams,
         annotations: DESTRUCTIVE_ANNOTATIONS,
         confirmMessage: (params) =>
-          `coa_create will execute DDL against the warehouse for project ${params.projectPath}${params.include ? ` (selector: ${params.include})` : " (all nodes)"}. This modifies schema and cannot be trivially rolled back.${params.v2Acknowledged ? " V2 alpha artifacts have been acknowledged." : ""}`,
+          `coa_create will execute DDL against the warehouse for project ${params.projectPath}${params.include ? ` (selector: ${params.include})` : " (all nodes)"}. This modifies schema and cannot be trivially rolled back.`,
       },
       coaCreateHandler
     ),
@@ -744,11 +877,11 @@ export function defineCoaTools(server: McpServer): ToolDefinition[] {
       {
         title: "COA Run (DML)",
         description:
-          "Execute `coa run` — runs DML (INSERT/MERGE) to populate the selected nodes.\n\nDESTRUCTIVE: modifies warehouse data. Requires confirmed=true.\n\nSame pre-flight checks and V2 HARD GUARD as coa_create — when V2 artifacts are present, `v2Acknowledged: true` is required and should only be set after the user has been told V2 is alpha. Uses a 30-minute timeout.\n\nArgs:\n  - projectPath (string, required)\n  - workspace, include, exclude (optional)\n  - confirmed (boolean): must be true to execute\n  - v2Acknowledged (boolean, optional): required when V2 artifacts are detected\n\nReturns:\n  { command, exitCode, stdout, stderr, preflightWarnings?, coaVersion }",
+          "Execute `coa run` — runs DML (INSERT/MERGE) to populate the selected nodes.\n\nDESTRUCTIVE: modifies warehouse data. Requires confirmed=true.\n\nSame pre-flight checks as coa_create. A `V2_DETECTED` preflight warning attaches for V2 projects but does not block execution (see coa_create for the V2 NOTICE). Uses a 30-minute timeout.\n\nArgs:\n  - projectPath (string, required)\n  - workspace, include, exclude (optional)\n  - confirmed (boolean): must be true to execute\n\nReturns:\n  { command, exitCode, stdout, stderr, preflightWarnings?, coaVersion }",
         inputSchema: ExecuteSelectorParams,
         annotations: DESTRUCTIVE_ANNOTATIONS,
         confirmMessage: (params) =>
-          `coa_run will execute DML against the warehouse for project ${params.projectPath}${params.include ? ` (selector: ${params.include})` : " (all nodes)"}. Tables will be truncated/inserted/merged per node config.${params.v2Acknowledged ? " V2 alpha artifacts have been acknowledged." : ""}`,
+          `coa_run will execute DML against the warehouse for project ${params.projectPath}${params.include ? ` (selector: ${params.include})` : " (all nodes)"}. Tables will be truncated/inserted/merged per node config.`,
       },
       coaRunHandler
     ),
@@ -758,7 +891,7 @@ export function defineCoaTools(server: McpServer): ToolDefinition[] {
       {
         title: "COA Plan",
         description:
-          "Generate a deployment plan. Reads the local project, diffs against the target environment, and writes a plan JSON (default coa-plan.json in the project root).\n\nNon-destructive: produces a plan file only. Safe to call without confirmation. The plan is then applied via coa_deploy.\n\nRequires COA cloud credentials (~/.coa/config or profile/token) and an environmentID.\n\nArgs:\n  - projectPath (string, required)\n  - environmentID (string, required)\n  - out (string, optional): plan output path\n  - gitsha, enableCache (optional)\n  - profile, token (optional)\n\nReturns:\n  { command, exitCode, stdout, stderr, preflightWarnings?, coaVersion }",
+          "Generate a deployment plan. Reads the local project, diffs against the target environment, and writes a plan JSON (default coa-plan.json in the project root).\n\nNon-destructive: produces a plan file only. Safe to call without confirmation. The plan is then applied via coa_deploy.\n\nRequires COA cloud credentials (~/.coa/config or profile/token) and an environmentID.\n\nV2 NOTICE: when the project contains V2 artifacts, a `V2_DETECTED` preflight warning attaches to the result (same shape as coa_create / coa_run). Execution is not blocked; see `coalesce://context/sql-node-v2-policy` for the two remaining rough edges.\n\nArgs:\n  - projectPath (string, required)\n  - environmentID (string, required)\n  - out (string, optional): plan output path\n  - gitsha, enableCache (optional)\n  - profile, token (optional)\n\nReturns:\n  { command, exitCode, stdout, stderr, preflightWarnings?, coaVersion }",
         inputSchema: PlanParams,
         annotations: WRITE_ANNOTATIONS,
       },
@@ -793,6 +926,61 @@ export function defineCoaTools(server: McpServer): ToolDefinition[] {
           `coa_refresh will execute DML in environment ${params.environmentID}${params.include ? ` (selector: ${params.include})` : " (all nodes in the environment)"}.${params.forceIgnoreEnvironmentStatus ? " WARNING: forceIgnoreEnvironmentStatus is set — the safety check that blocks refresh on environments with a failed deploy will be skipped." : ""}`,
       },
       coaRefreshHandler
+    ),
+
+    defineLocalTool(
+      "coa_list_warehouse_sources",
+      {
+        title: "COA List Warehouse Sources",
+        description:
+          "List warehouse tables visible to each storage location in a COA project. Wraps `coa sources list --json`.\n\nThree modes via flags:\n  - Neither `location` nor `all`: returns per-location SUMMARY counts (`totalTables`, `importedTables`, `newTables`). Cheap; use this first on unfamiliar projects.\n  - `location: <name>`: returns per-table detail for that one location, each row marked `alreadyExists: true` if a source node has already been scaffolded for it.\n  - `all: true`: per-table detail for every location. Potentially large — prefer scoping when you can.\n\nUse this to (a) figure out which locations have un-imported tables before calling coa_add_warehouse_sources, or (b) audit which scaffolded source nodes still match the warehouse.\n\nRead-only: queries the warehouse via the COA cloud profile, writes nothing. Profile resolution: input `profile` > `COALESCE_PROFILE` env > `[default]`.\n\nArgs:\n  - projectPath (string, required)\n  - location (string, optional)\n  - all (boolean, optional): mutually exclusive with `location`\n  - include (string, optional): glob filter on table names\n  - profile (string, optional)\n\nReturns:\n  { command, exitCode, stdout, stderr, json?, coaVersion }",
+        inputSchema: SourcesListParams,
+        annotations: READ_ONLY_LOCAL_ANNOTATIONS,
+      },
+      coaSourcesListHandler
+    ),
+
+    defineDestructiveLocalTool(
+      server,
+      "coa_add_warehouse_sources",
+      {
+        title: "COA Add Warehouse Sources (scaffold source nodes)",
+        description:
+          "Scaffold source-node YAML files from warehouse tables. Wraps `coa sources add --json`. Database and schema are read from the workspace's storage-location config and copied onto each scaffolded source node — no separate placeholders to fix up afterward, but verify the workspace config itself is correct first (the bootstrap tool seeds placeholders into it).\n\nDESTRUCTIVE: writes files into the project's `nodes/` tree. Requires `confirmed: true`. Existing source nodes are skipped unless `overwrite: true`.\n\nMUST pass exactly one of `location` or `all` (the CLI enforces this in non-TTY mode and so do we).\n\nDRY-RUN: pass `dryRun: true` to list what would be imported without writing files. The JSON shape is the same as a real write, with `wouldImport` reflecting the delta. `confirmed: true` is still required for consistency, but no files are created.\n\nProfile resolution: input `profile` > `COALESCE_PROFILE` env > `[default]`.\n\nUsage pattern: call `coa_list_warehouse_sources --location <name>` first to preview, then call this with the same scope.\n\nArgs:\n  - projectPath (string, required)\n  - location (string) OR all (boolean): exactly one required\n  - include (string, optional): glob filter\n  - overwrite (boolean, optional): re-import existing nodes\n  - dryRun (boolean, optional): preview without writing\n  - profile (string, optional)\n  - confirmed (boolean): must be true to execute. Required even when `dryRun: true`, for consistency with other destructive tools — no files are written in that case.\n\nReturns:\n  { command, exitCode, stdout, stderr, json?, coaVersion }",
+        inputSchema: SourcesAddParams,
+        annotations: DESTRUCTIVE_ANNOTATIONS,
+        confirmMessage: (params) => {
+          const scope = params.all
+            ? "all storage locations"
+            : `location '${params.location}'`;
+          const filter = params.include ? ` (filter: ${params.include})` : "";
+          if (params.dryRun) {
+            return `coa_add_warehouse_sources will PREVIEW (--dry-run) the source nodes that would be scaffolded for ${scope}${filter} in ${params.projectPath}. No files will be written.`;
+          }
+          return `coa_add_warehouse_sources will SCAFFOLD source node YAML files for ${scope}${filter} in ${params.projectPath}. ${params.overwrite ? "Existing source nodes will be re-imported." : "Existing source nodes will be skipped."}`;
+        },
+      },
+      coaSourcesAddHandler
+    ),
+
+    defineDestructiveLocalTool(
+      server,
+      "coa_remove_warehouse_sources",
+      {
+        title: "COA Remove Warehouse Sources (delete scaffolded YAML)",
+        description:
+          "Delete scaffolded source-node YAML files from the project. Wraps `coa sources remove --json --yes` (the MCP layer handles confirmation; `--yes` is always passed to the CLI).\n\nDESTRUCTIVE: removes files from disk. Requires `confirmed: true`. Hand-renamed (\"unmanaged\") files are reported but NOT removed — the CLI considers them user-owned.\n\nMUST pass exactly one of `location` or `all`.\n\nPROFILE LIMITATION: unlike list/add, the underlying `coa sources remove` does NOT accept a `--profile` flag in COA 7.35 (errors `unknown option '--profile'`). Profile resolution falls back to `[default]` in ~/.coa/config. If that diverges from the agent's intended profile, the agent should temporarily set `[default]` or wait for the upstream patch.\n\nUsage pattern: when re-onboarding a location or cleaning up after a schema rename. Pair with `coa_list_warehouse_sources` to confirm scope first.\n\nArgs:\n  - projectPath (string, required)\n  - location (string) OR all (boolean): exactly one required\n  - include (string, optional): glob filter (e.g. 'OLD_*')\n  - confirmed (boolean): must be true to execute\n\nReturns:\n  { command, exitCode, stdout, stderr, json?, coaVersion }",
+        inputSchema: SourcesRemoveParams,
+        annotations: DESTRUCTIVE_ANNOTATIONS,
+        confirmMessage: (params) => {
+          const scope = params.all
+            ? "all storage locations"
+            : `location '${params.location}'`;
+          const filter = params.include ? ` (filter: ${params.include})` : "";
+          return `coa_remove_warehouse_sources will DELETE scaffolded source node YAML files for ${scope}${filter} in ${params.projectPath}. Hand-edited or renamed files are skipped.`;
+        },
+      },
+      coaSourcesRemoveHandler
     ),
 
     defineLocalTool(

@@ -20,6 +20,7 @@ MCP server for [Coalesce](https://coalesce.io/). Built for **Snowflake [Cortex C
 | 📦 | Walk through the full setup | [Full Installation](#full-installation) |
 | 🔑 | Authenticate (env var or `~/.coa/config`) | [Credentials](#credentials) |
 | 🌐 | Run against multiple Coalesce environments | [Multiple environments](#multiple-environments) |
+| 📥 | Scaffold source nodes from warehouse tables | [Tools → warehouse source discovery](#tools) |
 | 🔒 | Lock prod down to read-only | [Safety model](docs/safety-model.md) |
 
 ---
@@ -482,6 +483,14 @@ Set `COALESCE_MCP_SKILLS_DIR` to make skills editable on disk. Each skill resolv
 - 🧰 **`coa_deploy`** - Apply a plan JSON to a cloud environment ⚠️
 - 🧰 **`coa_refresh`** - Run DML for selected nodes in an already-deployed environment (no local project required) ⚠️
 
+**Warehouse source discovery (bundled CLI, new in v0.10)**
+
+Pair these three to onboard warehouse tables as source nodes without hand-writing YAML. Typical flow: `list` to see per-location counts, `add` (scoped by `location`) to scaffold, optionally `remove` to drop nodes when a location is retired. Each `add` populates the source node's `database`/`schema` from the workspace config — no placeholder values to fix up afterward.
+
+- 🧰 **`coa_list_warehouse_sources`** - List warehouse tables per storage location; summary or per-table detail (with `alreadyExists` flags)
+- 🧰 **`coa_add_warehouse_sources`** ⚠️ - Scaffold source-node YAML files from warehouse tables; supports `dryRun: true` for preview
+- 🧰 **`coa_remove_warehouse_sources`** ⚠️ - Delete scaffolded source-node YAML; hand-renamed files are skipped
+
 </details>
 
 <details>
@@ -604,6 +613,9 @@ my-project/
 
 **V1 vs V2** - the format is pinned by `fileVersion` in `data.yml`. **V1** (`fileVersion: 1` or `2`) stores each node as a single YAML file with columns, transforms, and config inline. **V2** (`fileVersion: 3`) is SQL-first: the node body lives in a `.sql` file using `@id` / `@nodeType` annotations and `{{ ref() }}` references, with YAML retained for config. New projects default to V2; existing V1 projects keep working unchanged.
 
+> [!NOTE]
+> **V2 status as of v0.10.** V2 is supported. Earlier versions of this MCP required a `v2Acknowledged: true` flag on `coa_create` / `coa_run` / `coa_plan` because the V2 parser had silent failure modes. COA 7.35 fixed the two biggest (bidirectional config-annotation sync, `UNION ALL` preservation), so the flag has been removed. Two minor rough edges remain when authoring V2 — `coa validate` false positives on aliased columns, and parse errors rendering to zero-column `CREATE TABLE ... AS SELECT WHERE 1=0`. The `V2_DETECTED` preflight warning surfaces both; the `coalesce://context/sql-node-v2-policy` resource has the full playbook.
+
 </details>
 
 Point the MCP at this directory by setting `repoPath` in `~/.coa/config` or `COALESCE_REPO_PATH` in your env block.
@@ -641,6 +653,26 @@ The `/coalesce-setup` prompt detects a missing `workspaces.yml` and walks you th
   </details>
 
 Ask your agent to verify the setup - e.g. *"Run `coa_doctor` on my project and summarize the results."* It checks `data.yml`, `workspaces.yml`, credentials, and warehouse connectivity end to end.
+
+<details>
+<summary><b>Simpler alternative: <code>workspace.yml</code> (singular, COA 7.35+)</b></summary>
+
+COA 7.35 (the version bundled with v0.10) also accepts a `workspace.yml` (note: **singular**, not the plural `workspaces.yml` above). It's just a flat `locations:` map — no top-level workspace names, no `connection:` block — and is suitable when you only need local storage mappings and don't need to switch between named workspaces.
+
+```yaml
+# workspace.yml (singular) - per-repo local storage mappings only
+locations:
+  SRC_INGEST_TASTY_BITES:
+    database: JESSE_DEV
+    schema: INGEST_TASTY_BITES
+  ANALYTICS:
+    database: JESSE_DEV
+    schema: ANALYTICS
+```
+
+The two files are independent: `workspaces.yml` (plural) handles multi-workspace cloud profiles, `workspace.yml` (singular) handles per-repo local mappings. Pick the simpler shape if multi-workspace isn't a need. Fetch the canonical schema via `coa_describe` (`topic: "schema"`, `subtopic: "workspace"`).
+
+</details>
 
 **3. Pick an auth path:**
 

@@ -56,14 +56,16 @@ export function runPreflight(
 
 /**
  * Scan for V2 artifacts (fileVersion: 2 node types, .sql nodes) and return the
- * warnings to append. V2 is currently in the `@next` COA alpha channel — the
- * warning points the agent at the policy resource before it edits or executes
- * anything in a V2 project.
+ * warnings to append. As of COA 7.35, V2 is no longer guarded — execution
+ * proceeds — but two rough edges remain worth surfacing: false-positive
+ * column-reference errors from `coa validate`, and silent zero-column CTAS
+ * output when a SELECT has a parse error. The warning points agents at the
+ * policy resource for the full list.
  *
  * Returns an empty array when the project is confirmed V1 (scan completed, no
  * V2 artifacts found). Returns a `V2_SCAN_FAILED` warning when a scan failure
- * made the counts unreliable — "couldn't read" is not the same as "nothing
- * there," and the hard guard in coa_create/coa_run depends on this distinction.
+ * made the counts unreliable — informational only; execution is no longer
+ * blocked on it.
  *
  * Exported so coa_doctor can attach the same warnings without running the full
  * preflight.
@@ -91,22 +93,19 @@ export function detectV2Artifacts(projectPath: string): PreflightIssue[] {
     }
     out.push({
       level: "warning",
-      code: "V2_ALPHA_DETECTED",
+      code: "V2_DETECTED",
       message:
-        `V2 artifacts detected (${parts.join(", ")}). V2 SQL nodes + fileVersion: 2 node types ship in the \`@next\` COA channel and are not yet GA — known rough edges include silent validate false positives, UNION ALL dropped from the body, and UI/CLI divergence on required config fields. Surface this to the user before editing or executing anything V2-related. See \`coalesce://context/sql-node-v2-policy\`.`,
+        `V2 artifacts detected (${parts.join(", ")}). V2 SQL nodes are supported (annotation sync + UNION ALL handling shipped in 7.35), but two rough edges remain: \`coa validate\` may flag aliased columns on V2 nodes as "missing source columns" (false positive — non-blocking), and a SELECT with a parse error renders to \`CREATE TABLE ... AS SELECT WHERE 1=0\` with zero columns and reports success. Read \`coalesce://context/sql-node-v2-policy\` before editing V2 templates or converting V1 nodes.`,
       path: projectPath,
     });
   }
 
-  // Surface scan failures even when count > 0 — partial reads can undercount,
-  // and the hard guard should not treat a partial scan that found nothing as
-  // indistinguishable from a clean V1 project.
   if (scanErrors.length > 0) {
     out.push({
       level: "warning",
       code: "V2_SCAN_FAILED",
       message:
-        `Could not fully scan for V2 artifacts (${scanErrors.join("; ")}). Counts may be under-reported; treat this project as potentially V2 until re-scanned. Investigate the filesystem error (permissions, broken symlink, etc.) before running coa_create / coa_run.`,
+        `Could not fully scan for V2 artifacts (${scanErrors.join("; ")}). Counts may be under-reported. Investigate the filesystem error (permissions, broken symlink, etc.) if the V2 detection result looks wrong.`,
       path: projectPath,
     });
   }
@@ -156,9 +155,10 @@ function countSqlNodes(projectPath: string): CountResult {
   const errors: string[] = [];
   const hitCap = collectSqlFilesWithErrors(nodesDir, files, errors);
   if (hitCap) {
-    // Partial scan — the V2 hard guard depends on "couldn't rule out V2" vs
-    // "no V2 found" being distinguishable. A truncated scan that returns a
-    // clean count must surface as a scan failure, not a V1-clean project.
+    // Partial scan — surface the truncation as a scan error so V2_SCAN_FAILED
+    // fires. Agents still need to distinguish "no V2 found" from "couldn't read
+    // enough to tell" when interpreting the warning, even though execution is
+    // no longer blocked on the difference (V2 hard guard removed in v0.10).
     errors.push(
       `hit MAX_SQL_FILES_SCANNED cap (${MAX_SQL_FILES_SCANNED}); scan may be incomplete`
     );
@@ -633,21 +633,10 @@ function inspectSqlFile(
     });
   }
 
-  // Literal UNION ALL outside comments is silently dropped by the V2 parser —
-  // only the first SELECT is captured. Users should configure insertStrategy
-  // instead. Strip block/line comments before checking to reduce false positives.
-  const stripped = content
-    .replace(/--[^\n]*/g, "")
-    .replace(/\/\*[\s\S]*?\*\//g, "");
-  if (/\bUNION\s+ALL\b/i.test(stripped)) {
-    warnings.push({
-      level: "warning",
-      code: "SQL_LITERAL_UNION_ALL",
-      message:
-        "SQL node contains literal UNION ALL. The V2 parser captures only the first SELECT; data from subsequent branches is silently dropped. Use the `insertStrategy: UNION ALL` config in the node type instead.",
-      path: filePath,
-    });
-  }
+  // 7.35 fixed the V2 parser's UNION ALL silent-drop (second SELECT now
+  // preserved end-to-end). The legacy SQL_LITERAL_UNION_ALL preflight has
+  // been removed; the only V2-body footgun still worth catching at preflight
+  // time is double-quoted ref(), handled above.
 }
 
 /**
