@@ -100,7 +100,7 @@ export function registerPrompts(server: McpServer): void {
             type: "text",
             text:
               "To diagnose a failing node, follow this sequence:\n" +
-              "1. Identify the environment and recent runs: list_environments → list_environment_jobs → get_run_details (for the most recent failed run)\n" +
+              "1. Identify the environment and recent runs: list_environments → list_environment_jobs (or find_jobs_by_name if the user gave a job name) → get_run_details (for the most recent failed run; get_job_run_details_by_name skips the lookup when the job name is unique)\n" +
               "2. Run diagnose_run_failure with the failed run ID to get structured root-cause analysis\n" +
               "3. Check the node definition: get_workspace_node to see the SQL, config, and column setup\n" +
               "4. Check upstream dependencies: get_upstream_nodes to see if a parent node failed first (cascade failures are common)\n" +

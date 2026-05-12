@@ -1,13 +1,10 @@
 import { type CoalesceClient } from "../../client.js";
-import {
-  getWorkspaceNode,
-  listWorkspaceNodes,
-} from "../../coalesce/api/nodes.js";
 import { listWorkspaceNodeTypes } from "../workspace/mutations.js";
-import { isPlainObject, rethrowNonRecoverableOrServerError } from "../../utils.js";
+import { isPlainObject, rethrowNonRecoverableOrServerError, safeErrorMessage } from "../../utils.js";
 import { type WorkspaceNodeIndexEntry } from "../shared/node-helpers.js";
+import { getWorkspaceNodeIndex } from "../cache/workspace-node-index.js";
+import { getCachedOrFetchWorkspaceNodeDetail } from "../cache/workspace-node-detail-index.js";
 import {
-  WORKSPACE_NODE_PAGE_LIMIT,
   type PipelinePlan,
   type ParsedSqlSourceRef,
   type PlannedSourceRef,
@@ -25,71 +22,6 @@ export {
   buildDefaultNodeName,
   buildPlanFromSql,
 } from "./plan-builder.js";
-
-const MAX_PAGES = 500;
-
-async function listAllWorkspaceNodes(
-  client: CoalesceClient,
-  workspaceID: string
-): Promise<WorkspaceNodeIndexEntry[]> {
-  const nodes: WorkspaceNodeIndexEntry[] = [];
-  const seenCursors = new Set<string>();
-  let next: string | undefined;
-  let isFirstPage = true;
-  let pageCount = 0;
-
-  while (isFirstPage || next) {
-    if (++pageCount > MAX_PAGES) {
-      throw new Error(
-        `Workspace node pagination exceeded ${MAX_PAGES} pages (${nodes.length} nodes fetched). ` +
-        `This likely indicates an API bug. The nodes fetched so far are not returned.`
-      );
-    }
-    const response = await listWorkspaceNodes(client, {
-      workspaceID,
-      limit: WORKSPACE_NODE_PAGE_LIMIT,
-      orderBy: "id",
-      ...(next ? { startingFrom: next } : {}),
-    });
-
-    if (!isPlainObject(response)) {
-      throw new Error("Workspace node list response was not an object");
-    }
-
-    if (Array.isArray(response.data)) {
-      for (const item of response.data) {
-        if (!isPlainObject(item) || typeof item.id !== "string" || typeof item.name !== "string") {
-          continue;
-        }
-        nodes.push({
-          id: item.id,
-          name: item.name,
-          nodeType: typeof item.nodeType === "string" ? item.nodeType : null,
-          locationName:
-            typeof item.locationName === "string" ? item.locationName : null,
-        });
-      }
-    }
-
-    const responseNext =
-      typeof response.next === "string" && response.next.trim().length > 0
-        ? response.next
-        : typeof response.next === "number"
-          ? String(response.next)
-          : undefined;
-    if (responseNext) {
-      if (seenCursors.has(responseNext)) {
-        throw new Error(`Workspace node pagination repeated cursor ${responseNext}`);
-      }
-      seenCursors.add(responseNext);
-    }
-
-    next = responseNext;
-    isFirstPage = false;
-  }
-
-  return nodes;
-}
 
 function getNodeLocationName(node: Record<string, unknown>): string | null {
   if (typeof node.locationName === "string" && node.locationName.trim().length > 0) {
@@ -119,7 +51,7 @@ export async function resolveSqlRefsToWorkspaceNodes(
     return { refs, openQuestions, warnings, predecessorNodes };
   }
 
-  const workspaceNodes = await listAllWorkspaceNodes(client, workspaceID);
+  const workspaceNodes = await getWorkspaceNodeIndex(client, workspaceID);
   const nodesByNormalizedName = new Map<string, WorkspaceNodeIndexEntry[]>();
   for (const node of workspaceNodes) {
     const normalized = normalizeSqlIdentifier(node.name);
@@ -178,10 +110,11 @@ export async function resolveSqlRefsToWorkspaceNodes(
       try {
         detailedMatches = await Promise.all(
           matches.map(async (match) => {
-            const node = await getWorkspaceNode(client, {
+            const node = await getCachedOrFetchWorkspaceNodeDetail(
+              client,
               workspaceID,
-              nodeID: match.id,
-            });
+              match.id
+            );
             return {
               match,
               node: isPlainObject(node) ? node : null,
@@ -190,7 +123,7 @@ export async function resolveSqlRefsToWorkspaceNodes(
         );
       } catch (error) {
         rethrowNonRecoverableOrServerError(error);
-        const reason = error instanceof Error ? error.message : String(error);
+        const reason = safeErrorMessage(error);
         warnings.push(`Could not fetch details for candidates of "${ref.nodeName}" (${reason}).`);
         openQuestions.push(
           `Multiple workspace nodes named "${ref.nodeName}" were found but could not be fully inspected. Provide sourceNodeIDs before creation.`
@@ -242,13 +175,14 @@ export async function resolveSqlRefsToWorkspaceNodes(
     }
     let predecessor: unknown;
     try {
-      predecessor = await getWorkspaceNode(client, {
+      predecessor = await getCachedOrFetchWorkspaceNodeDetail(
+        client,
         workspaceID,
-        nodeID: ref.nodeID,
-      });
+        ref.nodeID
+      );
     } catch (error) {
       rethrowNonRecoverableOrServerError(error);
-      const reason = error instanceof Error ? error.message : String(error);
+      const reason = safeErrorMessage(error);
       warnings.push(`Could not fetch predecessor node "${ref.nodeName}" (${ref.nodeID}): ${reason}. Column passthrough will not be available.`);
       continue;
     }
@@ -294,10 +228,11 @@ export async function getSourceNodesByID(
   const warnings: string[] = [];
 
   for (const sourceNodeID of sourceNodeIDs) {
-    const node = await getWorkspaceNode(client, {
+    const node = await getCachedOrFetchWorkspaceNodeDetail(
+      client,
       workspaceID,
-      nodeID: sourceNodeID,
-    });
+      sourceNodeID
+    );
     if (!isPlainObject(node)) {
       openQuestions.push(
         `Could not read source node ${sourceNodeID} in workspace ${workspaceID}.`
@@ -364,7 +299,7 @@ export async function getWorkspaceNodeTypeInventory(
   } catch (error) {
     // Auth and network errors indicate a broken session — let them propagate
     rethrowNonRecoverableOrServerError(error);
-    const reason = error instanceof Error ? error.message : String(error);
+    const reason = safeErrorMessage(error);
     return {
       nodeTypes: [],
       counts: {},

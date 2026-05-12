@@ -1,6 +1,6 @@
 {
   "name": "coalesce-transform-mcp",
-  "version": "0.7.2",
+  "version": "0.9.0-preview.4",
   "mcpName": "io.github.jessemarshall/coalesce-transform",
   "description": "MCP server for the Coalesce Transform API; run tools support Snowflake Key Pair and PAT auth",
   "main": "dist/index.js",
@@ -38,11 +38,11 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/jessemarshall/coalesce-transform-mcp.git"
+    "url": "https://github.com/Coalesce-Software-Inc/coalesce-transform-mcp.git"
   },
   "license": "MIT",
   "dependencies": {
-    "@coalescesoftware/coa": "7.33.0-alpha.73.h7b449dd800e9",
+    "@coalescesoftware/coa": "7.34.0-alpha.23.h90380751901e",
     "@modelcontextprotocol/sdk": "^1.29.0",
     "yaml": "^2.8.3",
     "zod": "^3.24.0"

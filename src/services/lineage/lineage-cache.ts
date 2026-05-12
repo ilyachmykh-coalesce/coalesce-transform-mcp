@@ -3,14 +3,13 @@ import { join } from "node:path";
 import type { CoalesceClient, QueryParams } from "../../client.js";
 import { listWorkspaceNodes } from "../../coalesce/api/nodes.js";
 import { validatePathSegment } from "../../coalesce/types.js";
-import { isPlainObject } from "../../utils.js";
+import { isPlainObject, safeErrorMessage } from "../../utils.js";
 import { CACHE_DIR_NAME, getCacheBaseDir } from "../../cache-dir.js";
 import type { WorkflowProgressReporter } from "../../workflows/progress.js";
-import { DEFAULT_PAGE_SIZE, DETAIL_FETCH_TIMEOUT_MS } from "../../constants.js";
+import { DEFAULT_PAGE_SIZE, getDetailFetchTimeoutMs, MAX_PAGES } from "../../constants.js";
 
 const DEFAULT_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const MAX_CACHE_ENTRIES = 50;
-const MAX_PAGES = 500;
 const PROGRESS_INTERVAL = 500;
 
 export type LineageNode = {
@@ -247,7 +246,7 @@ function tryLoadFromSnapshot(workspaceID: string, baseDir: string): Record<strin
 
     return items;
   } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
+    const reason = safeErrorMessage(error);
     process.stderr.write(`[tryLoadFromSnapshot] Failed to load snapshot for workspace ${workspaceID}: ${reason}\n`);
     return null;
   }
@@ -303,7 +302,7 @@ async function fetchAllNodes(
       limit: DEFAULT_PAGE_SIZE,
       orderBy: "id",
       ...(next ? { startingFrom: next } : {}),
-    } as QueryParams & { workspaceID: string }, { timeoutMs: DETAIL_FETCH_TIMEOUT_MS });
+    } as QueryParams & { workspaceID: string }, { timeoutMs: getDetailFetchTimeoutMs() });
 
     const page = parsePage(response);
     for (const item of page.data) {

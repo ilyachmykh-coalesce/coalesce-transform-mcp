@@ -9,7 +9,7 @@ import { sanitizeResponse, validatePathSegment } from "../../coalesce/types.js";
 import type { NodeSummary } from "../workspace/analysis.js";
 import { isPlainObject } from "../../utils.js";
 import { CACHE_DIR_NAME, getCacheBaseDir } from "../../cache-dir.js";
-import { DEFAULT_PAGE_SIZE, DETAIL_FETCH_TIMEOUT_MS, type RunStatus } from "../../constants.js";
+import { DEFAULT_PAGE_SIZE, getDetailFetchTimeoutMs, MAX_PAGES, type RunStatus } from "../../constants.js";
 
 type PaginatedParams = {
   pageSize?: number;
@@ -68,6 +68,12 @@ async function fetchAllPaginatedToMemory(
   let pageCount = 0;
 
   while (isFirstPage || next) {
+    if (pageCount >= MAX_PAGES) {
+      throw new Error(
+        `Pagination exceeded ${MAX_PAGES} pages (${items.length} items collected). ` +
+          `This likely indicates an API bug returning unique cursors indefinitely.`
+      );
+    }
     const response = await fetchPage({
       ...baseParams,
       limit: pageSize,
@@ -159,11 +165,21 @@ export function promoteSnapshotArtifacts(
       rmSync(metaBackupPath, { force: true });
     }
   } catch (error) {
-    // Remove any partially promoted new files before restoring the previous pair.
-    if (existsSync(ndjsonPath) && existsSync(ndjsonBackupPath)) {
+    // Remove any partially promoted new file before restoring the previous pair.
+    // Two cases for a present file at the final path during rollback:
+    //   1. hadX === true: original was renamed to backup, then the new file was
+    //      renamed into place. Delete the new file iff the backup exists, so we
+    //      can restore. Without a backup we can't tell new from original — leave
+    //      the file alone rather than risk deleting the original.
+    //   2. hadX === false: no original existed when we started, so any file at
+    //      the final path is by definition the partially promoted new file.
+    //      Delete it unconditionally — otherwise a meta rename failure on a
+    //      first-time write leaves an orphan ndjson that future readers treat
+    //      as a corrupt cache (no matching meta).
+    if (existsSync(ndjsonPath) && (existsSync(ndjsonBackupPath) || !hadNdjson)) {
       rmSync(ndjsonPath, { force: true });
     }
-    if (existsSync(metaPath) && existsSync(metaBackupPath)) {
+    if (existsSync(metaPath) && (existsSync(metaBackupPath) || !hadMeta)) {
       rmSync(metaPath, { force: true });
     }
 
@@ -208,6 +224,12 @@ export async function streamAllPaginatedToDisk(
     let pageCount = 0;
 
     while (isFirstPage || next) {
+      if (pageCount >= MAX_PAGES) {
+        throw new Error(
+          `Pagination exceeded ${MAX_PAGES} pages (${totalItems} items streamed). ` +
+            `This likely indicates an API bug returning unique cursors indefinitely.`
+        );
+      }
       const response = await fetchPage({
         ...baseParams,
         limit: pageSize,
@@ -298,7 +320,7 @@ export async function fetchAllWorkspaceNodes(
   client: CoalesceClient,
   params: { workspaceID: string; detail?: boolean } & PaginatedParams
 ): Promise<PaginatedCollectionResult> {
-  const requestOptions = params.detail ? { timeoutMs: DETAIL_FETCH_TIMEOUT_MS } : undefined;
+  const requestOptions = params.detail ? { timeoutMs: getDetailFetchTimeoutMs() } : undefined;
   return fetchAllPaginatedToMemory(
     (queryParams) => listWorkspaceNodes(client, queryParams as QueryParams & { workspaceID: string }, requestOptions),
     {
@@ -313,7 +335,7 @@ export async function fetchAllEnvironmentNodes(
   client: CoalesceClient,
   params: { environmentID: string; detail?: boolean } & PaginatedParams
 ): Promise<PaginatedCollectionResult> {
-  const requestOptions = params.detail ? { timeoutMs: DETAIL_FETCH_TIMEOUT_MS } : undefined;
+  const requestOptions = params.detail ? { timeoutMs: getDetailFetchTimeoutMs() } : undefined;
   return fetchAllPaginatedToMemory(
     (queryParams) =>
       listEnvironmentNodes(client, queryParams as QueryParams & { environmentID: string }, requestOptions),
@@ -395,7 +417,7 @@ export async function cacheWorkspaceNodes(
   const ndjsonPath = join(directory, fileName);
   const metaPath = join(directory, fileName.replace(/\.ndjson$/, ".meta.json"));
 
-  const requestOptions = detail ? { timeoutMs: DETAIL_FETCH_TIMEOUT_MS } : undefined;
+  const requestOptions = detail ? { timeoutMs: getDetailFetchTimeoutMs() } : undefined;
   const result = await streamAllPaginatedToDisk(
     (queryParams) =>
       listWorkspaceNodes(client, queryParams as QueryParams & { workspaceID: string }, requestOptions),
@@ -444,7 +466,7 @@ export async function cacheEnvironmentNodes(
   const ndjsonPath = join(directory, fileName);
   const metaPath = join(directory, fileName.replace(/\.ndjson$/, ".meta.json"));
 
-  const requestOptions = detail ? { timeoutMs: DETAIL_FETCH_TIMEOUT_MS } : undefined;
+  const requestOptions = detail ? { timeoutMs: getDetailFetchTimeoutMs() } : undefined;
   const result = await streamAllPaginatedToDisk(
     (queryParams) =>
       listEnvironmentNodes(client, queryParams as QueryParams & { environmentID: string }, requestOptions),
@@ -553,6 +575,11 @@ export async function cacheOrgUsers(
   const ndjsonPath = join(directory, "org-users.ndjson");
   const metaPath = join(directory, "org-users.meta.json");
 
+  // Intentionally no `itemTransform: sanitizeResponse` here — org-user
+  // records don't carry credentials. cacheRuns sanitizes because run payloads
+  // embed Snowflake auth from the refresh request. If a future API change
+  // starts returning OAuth state or tokens on org-users, add the transform
+  // and a parallel test under tests/services/snapshots.test.ts.
   const result = await streamAllPaginatedToDisk(
     (queryParams) => listOrgUsers(client, queryParams),
     {},

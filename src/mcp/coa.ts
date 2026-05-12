@@ -25,6 +25,7 @@ import {
   type PreflightReport,
 } from "../services/coa/preflight.js";
 import { redactSensitive } from "../services/coa/redact.js";
+import { safeErrorMessage } from "../utils.js";
 
 /**
  * Injected dependency for tests — lets us exercise handlers without spawning the CLI.
@@ -71,27 +72,74 @@ function formatCommand(args: string[]): string {
   return parts.join(" ");
 }
 
-function buildResult(args: string[], runResult: RunCoaResult): CoaToolResult {
-  // Resolver is already cached after the first call — cheap.
-  const version = (() => {
-    try {
-      return resolveCoaBinary().version;
-    } catch {
-      return null;
-    }
-  })();
+/** Resolver is cached after the first call — cheap. Returns null when the
+ *  bundled coa is missing entirely (resolver throws). */
+function safeResolveCoaVersion(): string | null {
+  try {
+    return resolveCoaBinary().version;
+  } catch {
+    return null;
+  }
+}
 
+function buildResult(args: string[], runResult: RunCoaResult): CoaToolResult {
   const out: CoaToolResult = {
     command: formatCommand(args),
     exitCode: runResult.exitCode,
     timedOut: runResult.timedOut,
     stdout: runResult.stdout,
     stderr: runResult.stderr,
-    coaVersion: version,
+    coaVersion: safeResolveCoaVersion(),
   };
   if ("json" in runResult) out.json = runResult.json;
   if (runResult.jsonParseError) out.jsonParseError = runResult.jsonParseError;
   return out;
+}
+
+/**
+ * Synthesize a CoaToolResult for a pre-flight error (e.g., {@link
+ * InvalidCoaProjectPathError} thrown by {@link validateProjectPath} before
+ * the CLI ever runs). Without this, the throw propagates up and the MCP SDK
+ * tries to wrap it into a response that lacks the required output-schema
+ * fields, which surfaces to the caller as a cryptic "Structured content does
+ * not match the tool's output schema" error instead of the actual problem.
+ */
+function buildPreflightErrorResult(args: string[], err: unknown): CoaToolResult {
+  const message = safeErrorMessage(err);
+  return {
+    command: formatCommand(args),
+    exitCode: -1,
+    timedOut: false,
+    stdout: "",
+    stderr: message,
+    coaVersion: safeResolveCoaVersion(),
+  };
+}
+
+/**
+ * Wrap a handler body in the {@link validateProjectPath} guard. If the path
+ * is invalid, return an actionable {@link buildPreflightErrorResult} that
+ * matches the declared output schema. Otherwise call the body with the
+ * resolved absolute `cwd`. Errors thrown from `body` (CoaPreflightError, V2
+ * guard, runtime failures) are NOT caught here — they propagate to
+ * `handleToolError` like before.
+ *
+ * `fallbackArgs` is the args list we'd report in the synthesized command
+ * field when the path is bad. It uses the un-validated raw path so the user
+ * sees what they passed.
+ */
+async function withProjectPath<TParams extends { projectPath: string }>(
+  params: TParams,
+  fallbackArgs: (rawProjectPath: string) => string[],
+  body: (cwd: string) => Promise<CoaToolResult>,
+): Promise<CoaToolResult> {
+  let cwd: string;
+  try {
+    cwd = validateProjectPath(params.projectPath);
+  } catch (err) {
+    return buildPreflightErrorResult(fallbackArgs(params.projectPath), err);
+  }
+  return body(cwd);
 }
 
 // ---------- input schemas (shared) ----------
@@ -99,6 +147,7 @@ function buildResult(args: string[], runResult: RunCoaResult): CoaToolResult {
 const ProjectPathParam = z.object({
   projectPath: z
     .string()
+    .min(1, "projectPath must not be empty")
     .describe(
       "Absolute or relative path to the COA project root (the directory containing data.yml)."
     ),
@@ -158,14 +207,19 @@ export async function coaDoctorHandler(
   params: z.infer<typeof ProjectPathParam>,
   runCoaFn: RunCoaFn = runCoa
 ): Promise<CoaToolResult> {
-  const cwd = validateProjectPath(params.projectPath);
-  const args = ["--json", "doctor", "--dir", cwd];
-  pushIf(args, "--workspace", params.workspace);
-  const result = await runCoaFn(args, { cwd, parseJson: true });
-  const toolResult = buildResult(args, redactDoctorRun(result));
-  const v2Issues = detectV2Artifacts(cwd);
-  if (v2Issues.length > 0) toolResult.preflightWarnings = v2Issues;
-  return toolResult;
+  return withProjectPath(
+    params,
+    (raw) => ["--json", "doctor", "--dir", raw],
+    async (cwd) => {
+      const args = ["--json", "doctor", "--dir", cwd];
+      pushIf(args, "--workspace", params.workspace);
+      const result = await runCoaFn(args, { cwd, parseJson: true });
+      const toolResult = buildResult(args, redactDoctorRun(result));
+      const v2Issues = detectV2Artifacts(cwd);
+      if (v2Issues.length > 0) toolResult.preflightWarnings = v2Issues;
+      return toolResult;
+    },
+  );
 }
 
 /**
@@ -198,35 +252,50 @@ export async function coaBootstrapWorkspacesHandler(
   params: z.infer<typeof BootstrapWorkspacesParams>,
   runCoaFn: RunCoaFn = runCoa
 ): Promise<CoaToolResult> {
-  const cwd = validateProjectPath(params.projectPath);
-  const args = ["--json", "doctor", "--dir", cwd, "--fix"];
-  pushIf(args, "--workspace", params.workspace);
-  const result = await runCoaFn(args, { cwd, parseJson: true });
-  return buildResult(args, redactDoctorRun(result));
+  return withProjectPath(
+    params,
+    (raw) => ["--json", "doctor", "--dir", raw, "--fix"],
+    async (cwd) => {
+      const args = ["--json", "doctor", "--dir", cwd, "--fix"];
+      pushIf(args, "--workspace", params.workspace);
+      const result = await runCoaFn(args, { cwd, parseJson: true });
+      return buildResult(args, redactDoctorRun(result));
+    },
+  );
 }
 
 export async function coaValidateHandler(
   params: z.infer<typeof SelectorParams>,
   runCoaFn: RunCoaFn = runCoa
 ): Promise<CoaToolResult> {
-  const cwd = validateProjectPath(params.projectPath);
-  const args = ["--json", "validate", "--dir", cwd];
-  pushIf(args, "--workspace", params.workspace);
-  pushIf(args, "--include", params.include);
-  pushIf(args, "--exclude", params.exclude);
-  const result = await runCoaFn(args, { cwd, parseJson: true });
-  return buildResult(args, result);
+  return withProjectPath(
+    params,
+    (raw) => ["--json", "validate", "--dir", raw],
+    async (cwd) => {
+      const args = ["--json", "validate", "--dir", cwd];
+      pushIf(args, "--workspace", params.workspace);
+      pushIf(args, "--include", params.include);
+      pushIf(args, "--exclude", params.exclude);
+      const result = await runCoaFn(args, { cwd, parseJson: true });
+      return buildResult(args, result);
+    },
+  );
 }
 
 export async function coaListProjectNodesHandler(
   params: z.infer<typeof ProjectPathParam>,
   runCoaFn: RunCoaFn = runCoa
 ): Promise<CoaToolResult> {
-  const cwd = validateProjectPath(params.projectPath);
-  const args = ["--json", "create", "--dir", cwd, "--list-nodes"];
-  pushIf(args, "--workspace", params.workspace);
-  const result = await runCoaFn(args, { cwd, parseJson: true });
-  return buildResult(args, result);
+  return withProjectPath(
+    params,
+    (raw) => ["--json", "create", "--dir", raw, "--list-nodes"],
+    async (cwd) => {
+      const args = ["--json", "create", "--dir", cwd, "--list-nodes"];
+      pushIf(args, "--workspace", params.workspace);
+      const result = await runCoaFn(args, { cwd, parseJson: true });
+      return buildResult(args, result);
+    },
+  );
 }
 
 const DryRunParams = SelectorParams;
@@ -235,36 +304,48 @@ export async function coaDryRunCreateHandler(
   params: z.infer<typeof DryRunParams>,
   runCoaFn: RunCoaFn = runCoa
 ): Promise<CoaToolResult> {
-  const cwd = validateProjectPath(params.projectPath);
-  const args = ["--verbose", "create", "--dir", cwd, "--dry-run"];
-  pushIf(args, "--workspace", params.workspace);
-  pushIf(args, "--include", params.include);
-  pushIf(args, "--exclude", params.exclude);
-  const result = await runCoaFn(args, { cwd });
-  return buildResult(args, result);
+  return withProjectPath(
+    params,
+    (raw) => ["--verbose", "create", "--dir", raw, "--dry-run"],
+    async (cwd) => {
+      const args = ["--verbose", "create", "--dir", cwd, "--dry-run"];
+      pushIf(args, "--workspace", params.workspace);
+      pushIf(args, "--include", params.include);
+      pushIf(args, "--exclude", params.exclude);
+      const result = await runCoaFn(args, { cwd });
+      return buildResult(args, result);
+    },
+  );
 }
 
 export async function coaDryRunRunHandler(
   params: z.infer<typeof DryRunParams>,
   runCoaFn: RunCoaFn = runCoa
 ): Promise<CoaToolResult> {
-  const cwd = validateProjectPath(params.projectPath);
-  const args = ["--verbose", "run", "--dir", cwd, "--dry-run"];
-  pushIf(args, "--workspace", params.workspace);
-  pushIf(args, "--include", params.include);
-  pushIf(args, "--exclude", params.exclude);
-  const result = await runCoaFn(args, { cwd });
-  return buildResult(args, result);
+  return withProjectPath(
+    params,
+    (raw) => ["--verbose", "run", "--dir", raw, "--dry-run"],
+    async (cwd) => {
+      const args = ["--verbose", "run", "--dir", cwd, "--dry-run"];
+      pushIf(args, "--workspace", params.workspace);
+      pushIf(args, "--include", params.include);
+      pushIf(args, "--exclude", params.exclude);
+      const result = await runCoaFn(args, { cwd });
+      return buildResult(args, result);
+    },
+  );
 }
 
 const DescribeParams = z.object({
   topic: z
     .string()
+    .min(1, "topic must not be empty")
     .describe(
       `Describe topic. Well-known topics: ${COA_DESCRIBE_TOPICS.join(", ")}. You may also pass 'command' or 'schema' together with a subtopic.`
     ),
   subtopic: z
     .string()
+    .min(1, "subtopic must not be empty when provided")
     .optional()
     .describe(
       "Optional subtopic (command name for topic='command', schema type for topic='schema')."
@@ -378,43 +459,54 @@ export async function coaCreateHandler(
   params: z.infer<typeof ExecuteSelectorParams>,
   runCoaFn: RunCoaFn = runCoa
 ): Promise<CoaToolResult> {
-  const cwd = validateProjectPath(params.projectPath);
-  const report = runPreflight(cwd, {
-    requireWorkspacesYml: true,
-    selectors: [params.include, params.exclude],
-  });
-  runOrThrow(report);
-  assertV2Acknowledged(report, params.v2Acknowledged);
-  const args = ["create", "--dir", cwd];
-  pushIf(args, "--workspace", params.workspace);
-  pushIf(args, "--include", params.include);
-  pushIf(args, "--exclude", params.exclude);
-  const result = await runCoaFn(args, { cwd, timeoutMs: 10 * 60_000 });
-  return attachPreflightWarnings(buildResult(args, result), report);
+  return withProjectPath(
+    params,
+    (raw) => ["create", "--dir", raw],
+    async (cwd) => {
+      const report = runPreflight(cwd, {
+        requireWorkspacesYml: true,
+        selectors: [params.include, params.exclude],
+      });
+      runOrThrow(report);
+      assertV2Acknowledged(report, params.v2Acknowledged);
+      const args = ["create", "--dir", cwd];
+      pushIf(args, "--workspace", params.workspace);
+      pushIf(args, "--include", params.include);
+      pushIf(args, "--exclude", params.exclude);
+      const result = await runCoaFn(args, { cwd, timeoutMs: 10 * 60_000 });
+      return attachPreflightWarnings(buildResult(args, result), report);
+    },
+  );
 }
 
 export async function coaRunHandler(
   params: z.infer<typeof ExecuteSelectorParams>,
   runCoaFn: RunCoaFn = runCoa
 ): Promise<CoaToolResult> {
-  const cwd = validateProjectPath(params.projectPath);
-  const report = runPreflight(cwd, {
-    requireWorkspacesYml: true,
-    selectors: [params.include, params.exclude],
-  });
-  runOrThrow(report);
-  assertV2Acknowledged(report, params.v2Acknowledged);
-  const args = ["run", "--dir", cwd];
-  pushIf(args, "--workspace", params.workspace);
-  pushIf(args, "--include", params.include);
-  pushIf(args, "--exclude", params.exclude);
-  const result = await runCoaFn(args, { cwd, timeoutMs: 30 * 60_000 });
-  return attachPreflightWarnings(buildResult(args, result), report);
+  return withProjectPath(
+    params,
+    (raw) => ["run", "--dir", raw],
+    async (cwd) => {
+      const report = runPreflight(cwd, {
+        requireWorkspacesYml: true,
+        selectors: [params.include, params.exclude],
+      });
+      runOrThrow(report);
+      assertV2Acknowledged(report, params.v2Acknowledged);
+      const args = ["run", "--dir", cwd];
+      pushIf(args, "--workspace", params.workspace);
+      pushIf(args, "--include", params.include);
+      pushIf(args, "--exclude", params.exclude);
+      const result = await runCoaFn(args, { cwd, timeoutMs: 30 * 60_000 });
+      return attachPreflightWarnings(buildResult(args, result), report);
+    },
+  );
 }
 
 const PlanParams = ProjectPathParam.merge(CloudAuthParams).extend({
   environmentID: z
     .string()
+    .min(1, "environmentID must not be empty")
     .describe("Target environment ID for the deployment plan."),
   out: z
     .string()
@@ -439,30 +531,36 @@ export async function coaPlanHandler(
   params: z.infer<typeof PlanParams>,
   runCoaFn: RunCoaFn = runCoa
 ): Promise<CoaToolResult> {
-  const cwd = validateProjectPath(params.projectPath);
-  const report = runPreflight(cwd, {});
-  runOrThrow(report);
-  assertV2Acknowledged(report, params.v2Acknowledged);
-  const args = [
-    "plan",
-    "--dir",
-    cwd,
-    "--environmentID",
-    params.environmentID,
-  ];
-  pushIf(args, "--out", params.out);
-  pushIf(args, "--gitsha", params.gitsha);
-  if (params.enableCache) args.push("--enableCache");
-  pushIf(args, "--profile", resolveProfile(params.profile));
-  pushIf(args, "--token", params.token);
-  const result = await runCoaFn(args, { cwd, timeoutMs: 10 * 60_000 });
-  return attachPreflightWarnings(buildResult(args, result), report);
+  return withProjectPath(
+    params,
+    (raw) => ["plan", "--dir", raw, "--environmentID", params.environmentID],
+    async (cwd) => {
+      const report = runPreflight(cwd, {});
+      runOrThrow(report);
+      assertV2Acknowledged(report, params.v2Acknowledged);
+      const args = [
+        "plan",
+        "--dir",
+        cwd,
+        "--environmentID",
+        params.environmentID,
+      ];
+      pushIf(args, "--out", params.out);
+      pushIf(args, "--gitsha", params.gitsha);
+      if (params.enableCache) args.push("--enableCache");
+      pushIf(args, "--profile", resolveProfile(params.profile));
+      pushIf(args, "--token", params.token);
+      const result = await runCoaFn(args, { cwd, timeoutMs: 10 * 60_000 });
+      return attachPreflightWarnings(buildResult(args, result), report);
+    },
+  );
 }
 
 const DeployParams = CloudAuthParams.extend({
-  environmentID: z.string().describe("Target environment ID to deploy into."),
+  environmentID: z.string().min(1, "environmentID must not be empty").describe("Target environment ID to deploy into."),
   plan: z
     .string()
+    .min(1, "plan path must not be empty")
     .describe("Path to the coa-plan.json produced by coa_plan. Must exist before calling."),
   confirmed: z
     .boolean()
@@ -493,7 +591,7 @@ export async function coaDeployHandler(
 }
 
 const RefreshParams = CloudAuthParams.extend({
-  environmentID: z.string().describe("Environment ID to refresh."),
+  environmentID: z.string().min(1, "environmentID must not be empty").describe("Environment ID to refresh."),
   include: z.string().optional().describe("Node selector to scope the refresh."),
   exclude: z.string().optional().describe("Node selector to exclude."),
   jobID: z.string().optional().describe("Run a specific deployed job."),
@@ -559,6 +657,11 @@ export function defineCoaTools(server: McpServer): ToolDefinition[] {
       coaBootstrapWorkspacesHandler
     ),
 
+    // MARGINAL (CLI-mirror sufferance under hunting-ground 2 — output parsing
+    // the CLI does badly): single `coa validate` call. Adds forced --json,
+    // JSON parse, project-path validation, version reporting. Re-evaluate
+    // and consider thinning or removing once `coa validate --json` ships
+    // a stable, documented schema. See targets/transform.md for the rule.
     defineLocalTool(
       "coa_validate",
       {
@@ -571,6 +674,10 @@ export function defineCoaTools(server: McpServer): ToolDefinition[] {
       coaValidateHandler
     ),
 
+    // MARGINAL (CLI-mirror sufferance under hunting-ground 2): single
+    // `coa create --list-nodes` call. Re-evaluate once `coa create
+    // --list-nodes --json` (or the equivalent) ships reliable structured
+    // output. See targets/transform.md for the rule.
     defineLocalTool(
       "coa_list_project_nodes",
       {
@@ -583,24 +690,33 @@ export function defineCoaTools(server: McpServer): ToolDefinition[] {
       coaListProjectNodesHandler
     ),
 
+    // MARGINAL (CLI-mirror sufferance under hunting-ground 2): single
+    // `coa create --dry-run --verbose` call. Anchors the
+    // `apply_sql_to_workspace_node` round-trip workflow. Re-evaluate once
+    // `coa create --dry-run --json` ships reliable structured output.
+    // See targets/transform.md for the rule.
     defineLocalTool(
       "coa_dry_run_create",
       {
         title: "COA Dry Run Create (DDL preview)",
         description:
-          "Preview the DDL that `coa create` would execute, without hitting the warehouse. Forces --dry-run --verbose.\n\nRuns entirely offline against local project files — no Coalesce cloud authentication or API calls. `coa create` (and `coa run`) are the offline local-dev commands; do not confuse with the scheduler-aware `coa deploy` / `coa plan` / `coa refresh` which target cloud environments.\n\nOUTPUT SHAPE (CD-16959+): dry-run reports pass/fail for every selected node rather than stopping at the first template error. Scan the full stdout — a non-zero exit code means one or more nodes failed, but successful nodes still render their generated SQL above/below the failures. Do not assume early output implies all-clear.\n\nCheck the stdout: table names should resolve (not blank), column types should not be UNKNOWN (indicates broken ref() targets), and SQL should look correct.\n\nLIMITATION: dry-run only exercises the SQL generator. It does NOT validate that referenced columns or types exist in the actual warehouse — a dry-run can succeed with column references that will fail at run-time with 'invalid identifier'. Use cortex or another Snowflake-capable MCP to confirm the schema when that matters.\n\nArgs:\n  - projectPath (string, required)\n  - workspace (string, optional)\n  - include / exclude (string, optional): Node selector\n\nReturns:\n  { command, exitCode, stdout, stderr, coaVersion }",
+          "Preview the DDL that `coa create` would execute, without hitting the warehouse. Forces --dry-run --verbose.\n\nRuns entirely offline against local project files — no Coalesce cloud authentication or API calls. `coa create` (and `coa run`) are the offline local-dev commands; do not confuse with the scheduler-aware `coa deploy` / `coa plan` / `coa refresh` which target cloud environments.\n\nOUTPUT SHAPE (CD-16959+): dry-run reports pass/fail for every selected node rather than stopping at the first template error. Scan the full stdout — a non-zero exit code means one or more nodes failed, but successful nodes still render their generated SQL above/below the failures. Do not assume early output implies all-clear.\n\nCheck the stdout: table names should resolve (not blank), column types should not be UNKNOWN (indicates broken ref() targets), and SQL should look correct.\n\nDOES NOT enforce the V2 acknowledgement guard that coa_create / coa_run / coa_plan apply, because dry-run runs the SQL generator offline and never touches the warehouse — there's no destructive surface to gate on. If an agent ran into the V2 hard guard on coa_create, dry-run is a useful diagnostic step but a green dry-run does NOT imply V2 alpha is safe to acknowledge for the destructive command.\n\nLIMITATION: dry-run only exercises the SQL generator. It does NOT validate that referenced columns or types exist in the actual warehouse — a dry-run can succeed with column references that will fail at run-time with 'invalid identifier'. Use cortex or another Snowflake-capable MCP to confirm the schema when that matters.\n\nArgs:\n  - projectPath (string, required)\n  - workspace (string, optional)\n  - include / exclude (string, optional): Node selector\n\nReturns:\n  { command, exitCode, stdout, stderr, coaVersion }",
         inputSchema: DryRunParams,
         annotations: READ_ONLY_LOCAL_ANNOTATIONS,
       },
       coaDryRunCreateHandler
     ),
 
+    // MARGINAL (CLI-mirror sufferance under hunting-ground 2): single
+    // `coa run --dry-run --verbose` call. Re-evaluate once `coa run
+    // --dry-run --json` ships reliable structured output. See
+    // targets/transform.md for the rule.
     defineLocalTool(
       "coa_dry_run_run",
       {
         title: "COA Dry Run Run (DML preview)",
         description:
-          "Preview the DML that `coa run` would execute, without hitting the warehouse. Forces --dry-run --verbose.\n\nRuns entirely offline against local project files — no Coalesce cloud authentication or API calls. `coa run` (and `coa create`) are the offline local-dev commands; do not confuse with the scheduler-aware `coa deploy` / `coa plan` / `coa refresh` which target cloud environments.\n\nOUTPUT SHAPE (CD-16959+): dry-run reports pass/fail for every selected node rather than stopping at the first template error. Scan the full stdout — a non-zero exit code means one or more nodes failed, but successful nodes still render their generated SQL above/below the failures.\n\nLIMITATION: dry-run only exercises the SQL generator. It does NOT validate that referenced columns or types exist in the actual warehouse — a dry-run can succeed with column references that will fail at run-time with 'invalid identifier'. Use cortex or another Snowflake-capable MCP to confirm the schema when that matters.\n\nArgs:\n  - projectPath (string, required)\n  - workspace (string, optional)\n  - include / exclude (string, optional): Node selector\n\nReturns:\n  { command, exitCode, stdout, stderr, coaVersion }",
+          "Preview the DML that `coa run` would execute, without hitting the warehouse. Forces --dry-run --verbose.\n\nRuns entirely offline against local project files — no Coalesce cloud authentication or API calls. `coa run` (and `coa create`) are the offline local-dev commands; do not confuse with the scheduler-aware `coa deploy` / `coa plan` / `coa refresh` which target cloud environments.\n\nOUTPUT SHAPE (CD-16959+): dry-run reports pass/fail for every selected node rather than stopping at the first template error. Scan the full stdout — a non-zero exit code means one or more nodes failed, but successful nodes still render their generated SQL above/below the failures.\n\nDOES NOT enforce the V2 acknowledgement guard that coa_create / coa_run / coa_plan apply, because dry-run runs the SQL generator offline and never touches the warehouse — there's no destructive surface to gate on. If an agent ran into the V2 hard guard on coa_run, dry-run is a useful diagnostic step but a green dry-run does NOT imply V2 alpha is safe to acknowledge for the destructive command.\n\nLIMITATION: dry-run only exercises the SQL generator. It does NOT validate that referenced columns or types exist in the actual warehouse — a dry-run can succeed with column references that will fail at run-time with 'invalid identifier'. Use cortex or another Snowflake-capable MCP to confirm the schema when that matters.\n\nArgs:\n  - projectPath (string, required)\n  - workspace (string, optional)\n  - include / exclude (string, optional): Node selector\n\nReturns:\n  { command, exitCode, stdout, stderr, coaVersion }",
         inputSchema: DryRunParams,
         annotations: READ_ONLY_LOCAL_ANNOTATIONS,
       },
@@ -674,7 +790,7 @@ export function defineCoaTools(server: McpServer): ToolDefinition[] {
         inputSchema: RefreshParams,
         annotations: DESTRUCTIVE_ANNOTATIONS,
         confirmMessage: (params) =>
-          `coa_refresh will execute DML in environment ${params.environmentID}${params.include ? ` (selector: ${params.include})` : " (all nodes in the environment)"}.`,
+          `coa_refresh will execute DML in environment ${params.environmentID}${params.include ? ` (selector: ${params.include})` : " (all nodes in the environment)"}.${params.forceIgnoreEnvironmentStatus ? " WARNING: forceIgnoreEnvironmentStatus is set — the safety check that blocks refresh on environments with a failed deploy will be skipped." : ""}`,
       },
       coaRefreshHandler
     ),

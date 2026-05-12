@@ -2,10 +2,18 @@ import { type CoalesceClient } from "../../client.js";
 import {
   getWorkspaceNode,
   setWorkspaceNode,
+  deleteWorkspaceNode as deleteWorkspaceNodeApi,
 } from "../../coalesce/api/nodes.js";
 import { fetchAllWorkspaceNodes } from "../cache/snapshots.js";
+import {
+  loadInventoryWithCache,
+  invalidateWorkspaceInventory,
+  type WorkspaceNodeInventoryEntry,
+} from "../cache/workspace-inventory.js";
+import { invalidateWorkspaceNodeIndex } from "../cache/workspace-node-index.js";
+import { invalidateWorkspaceNodeDetailIndex } from "../cache/workspace-node-detail-index.js";
 import { assertNoSqlOverridePayload } from "../policies/sql-override.js";
-import { isPlainObject } from "../../utils.js";
+import { isPlainObject, safeErrorMessage } from "../../utils.js";
 import {
   getNodeColumnCount,
   getNodeDependencyNames,
@@ -56,6 +64,39 @@ export {
 
 // ── Group B: Core update operations (kept in this file) ────────────────
 
+/**
+ * Wrapper around the raw `setWorkspaceNode` API that invalidates both the
+ * workspace-node-index and workspace-inventory caches. The node-index is
+ * keyed by id/name/location, and any PUT *can* carry a rename, relocation,
+ * or node-type change — so we invalidate unconditionally rather than
+ * trying to guess from the body. Inventory tracks node-type counts and
+ * must also be invalidated for the same reason.
+ *
+ * All service-layer writes should route through this helper; the raw API
+ * call should only be used by code that has a reason to skip invalidation.
+ */
+export async function setWorkspaceNodeAndInvalidate(
+  client: CoalesceClient,
+  params: { workspaceID: string; nodeID: string; body: Record<string, unknown> }
+): Promise<unknown> {
+  const result = await setWorkspaceNode(client, params);
+  invalidateWorkspaceInventory(params.workspaceID);
+  invalidateWorkspaceNodeIndex(params.workspaceID);
+  invalidateWorkspaceNodeDetailIndex(params.workspaceID);
+  return result;
+}
+
+export async function deleteWorkspaceNode(
+  client: CoalesceClient,
+  params: { workspaceID: string; nodeID: string }
+): Promise<unknown> {
+  const result = await deleteWorkspaceNodeApi(client, params);
+  invalidateWorkspaceInventory(params.workspaceID);
+  invalidateWorkspaceNodeIndex(params.workspaceID);
+  invalidateWorkspaceNodeDetailIndex(params.workspaceID);
+  return result;
+}
+
 export async function updateWorkspaceNode(
   client: CoalesceClient,
   params: {
@@ -73,11 +114,23 @@ export async function updateWorkspaceNode(
 
   const body = buildUpdatedWorkspaceNodeBody(current, params.changes);
 
-  return setWorkspaceNode(client, {
+  return setWorkspaceNodeAndInvalidate(client, {
     workspaceID: params.workspaceID,
     nodeID: params.nodeID,
     body,
   });
+}
+
+type SourceWithRefs = {
+  columnReferences: unknown[];
+};
+
+function hasColumnReferences(value: unknown): value is SourceWithRefs {
+  return (
+    isPlainObject(value) &&
+    Array.isArray(value.columnReferences) &&
+    value.columnReferences.length > 0
+  );
 }
 
 /**
@@ -95,14 +148,11 @@ function preserveColumnReferences(
   if (currentColumns.length === 0) return newColumns;
 
   // Build lookup: normalized column name → existing column's sources with columnReferences
-  const existingRefsByName = new Map<string, unknown[]>();
+  const existingRefsByName = new Map<string, SourceWithRefs[]>();
   for (const col of currentColumns) {
     if (!isPlainObject(col) || typeof col.name !== "string") continue;
     const sources = Array.isArray(col.sources) ? col.sources : [];
-    const refsWithLinks = sources.filter(
-      (s) => isPlainObject(s) && Array.isArray((s as Record<string, unknown>).columnReferences) &&
-        ((s as Record<string, unknown>).columnReferences as unknown[]).length > 0
-    );
+    const refsWithLinks = sources.filter(hasColumnReferences);
     if (refsWithLinks.length > 0) {
       existingRefsByName.set(normalizeColumnName(col.name), refsWithLinks);
     }
@@ -112,32 +162,24 @@ function preserveColumnReferences(
 
   // Enrich new columns with preserved references
   return newColumns.map((col) => {
-    if (!isPlainObject(col) || typeof (col as Record<string, unknown>).name !== "string") return col;
-    const colObj = col as Record<string, unknown>;
-    const normalized = normalizeColumnName(colObj.name as string);
+    if (!isPlainObject(col) || typeof col.name !== "string") return col;
+    const normalized = normalizeColumnName(col.name);
     const existingRefs = existingRefsByName.get(normalized);
     if (!existingRefs) return col;
 
     // If the new column already has sources with columnReferences, don't overwrite
-    const newSources = Array.isArray(colObj.sources) ? colObj.sources : [];
-    const hasRefs = newSources.some(
-      (s) => isPlainObject(s) && Array.isArray((s as Record<string, unknown>).columnReferences) &&
-        ((s as Record<string, unknown>).columnReferences as unknown[]).length > 0
-    );
-    if (hasRefs) return col;
+    const newSources = Array.isArray(col.sources) ? col.sources : [];
+    if (newSources.some(hasColumnReferences)) return col;
 
     // Carry over only columnReferences from existing sources, applying the new transform
-    const transform = typeof colObj.transform === "string" ? colObj.transform : "";
-    const enrichedSources = existingRefs.map((ref) => {
-      const refObj = ref as Record<string, unknown>;
-      return {
-        transform,
-        columnReferences: refObj.columnReferences ?? [],
-      };
-    });
+    const transform = typeof col.transform === "string" ? col.transform : "";
+    const enrichedSources = existingRefs.map((ref) => ({
+      transform,
+      columnReferences: ref.columnReferences,
+    }));
 
     return {
-      ...colObj,
+      ...col,
       sources: enrichedSources,
     };
   });
@@ -215,7 +257,7 @@ export async function replaceWorkspaceNodeColumns(
     appendWhereToJoinCondition(updated, params.whereCondition);
   }
 
-  return setWorkspaceNode(client, {
+  return setWorkspaceNodeAndInvalidate(client, {
     workspaceID: params.workspaceID,
     nodeID: params.nodeID,
     body: updated,
@@ -232,43 +274,39 @@ export async function replaceWorkspaceNodeColumns(
 export async function listWorkspaceNodeTypes(
   client: CoalesceClient,
   params: { workspaceID: string }
-): Promise<{
-  workspaceID: string;
-  basis: "observed_nodes";
-  nodeTypes: string[];
-  counts: Record<string, number>;
-  total: number;
-}> {
+): Promise<WorkspaceNodeInventoryEntry> {
   const { workspaceID } = params;
-  const nodes = await fetchAllWorkspaceNodes(client, {
-    workspaceID,
-    detail: false,
+  return loadInventoryWithCache(workspaceID, async () => {
+    const nodes = await fetchAllWorkspaceNodes(client, {
+      workspaceID,
+      detail: false,
+    });
+
+    const data = nodes.items;
+    const counts: Record<string, number> = {};
+    let total = 0;
+
+    for (const node of data) {
+      if (!isPlainObject(node)) {
+        continue;
+      }
+      const nodeType = node.nodeType;
+      if (typeof nodeType === "string" && nodeType.length > 0) {
+        counts[nodeType] = (counts[nodeType] ?? 0) + 1;
+        total++;
+      }
+    }
+
+    const nodeTypes = Object.keys(counts).sort((a, b) => counts[b] - counts[a]);
+
+    return {
+      workspaceID,
+      basis: "observed_nodes",
+      nodeTypes,
+      counts,
+      total,
+    };
   });
-
-  const data = nodes.items;
-  const counts: Record<string, number> = {};
-  let total = 0;
-
-  for (const node of data) {
-    if (!isPlainObject(node)) {
-      continue;
-    }
-    const nodeType = node.nodeType;
-    if (typeof nodeType === 'string' && nodeType.length > 0) {
-      counts[nodeType] = (counts[nodeType] ?? 0) + 1;
-      total++;
-    }
-  }
-
-  const nodeTypes = Object.keys(counts).sort((a, b) => counts[b] - counts[a]);
-
-  return {
-    workspaceID,
-    basis: "observed_nodes",
-    nodeTypes,
-    counts,
-    total
-  };
 }
 
 /**
@@ -356,7 +394,7 @@ export async function createNodeFromExternalSchema(
       columns: reconciledColumns,
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = safeErrorMessage(error);
     throw new Error(
       `Column reconciliation failed after node was created (nodeID: ${nodeID}). ` +
       `The node exists in the workspace with un-reconciled columns. ` +

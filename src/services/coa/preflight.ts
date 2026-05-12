@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import YAML from "yaml";
+import { safeErrorMessage } from "../../utils.js";
 import { SETUP_HINT } from "../setup/hint.js";
 
 export type PreflightIssue = {
@@ -125,7 +126,7 @@ function countV2NodeTypes(projectPath: string): CountResult {
     return {
       count: 0,
       errors: [
-        `nodeTypes/ readdir failed: ${err instanceof Error ? err.message : String(err)}`,
+        `nodeTypes/ readdir failed: ${safeErrorMessage(err)}`,
       ],
     };
   }
@@ -139,7 +140,7 @@ function countV2NodeTypes(projectPath: string): CountResult {
       raw = readFileSync(definitionPath, "utf8");
     } catch (err) {
       errors.push(
-        `nodeTypes/${entry}/definition.yml read failed: ${err instanceof Error ? err.message : String(err)}`
+        `nodeTypes/${entry}/definition.yml read failed: ${safeErrorMessage(err)}`
       );
       continue;
     }
@@ -176,7 +177,7 @@ function collectSqlFilesWithErrors(
     names = readdirSync(directory);
   } catch (err) {
     errors.push(
-      `${directory} readdir failed: ${err instanceof Error ? err.message : String(err)}`
+      `${directory} readdir failed: ${safeErrorMessage(err)}`
     );
     return false;
   }
@@ -188,7 +189,7 @@ function collectSqlFilesWithErrors(
       stat = statSync(entryPath);
     } catch (err) {
       errors.push(
-        `${entryPath} stat failed: ${err instanceof Error ? err.message : String(err)}`
+        `${entryPath} stat failed: ${safeErrorMessage(err)}`
       );
       continue;
     }
@@ -230,7 +231,7 @@ function checkDataYml(
     errors.push({
       level: "error",
       code: "DATA_YML_READ_FAILED",
-      message: `Could not read data.yml: ${err instanceof Error ? err.message : String(err)}`,
+      message: `Could not read data.yml: ${safeErrorMessage(err)}`,
       path,
     });
     return;
@@ -273,7 +274,13 @@ function checkLocationsYml(
   let raw: string;
   try {
     raw = readFileSync(path, "utf8");
-  } catch {
+  } catch (err) {
+    warnings.push({
+      level: "warning",
+      code: "LOCATIONS_YML_READ_FAILED",
+      message: `locations.yml exists but could not be read: ${safeErrorMessage(err)}. Check file permissions.`,
+      path,
+    });
     return;
   }
   let parsed: unknown;
@@ -283,7 +290,7 @@ function checkLocationsYml(
     warnings.push({
       level: "warning",
       code: "LOCATIONS_YML_PARSE_FAILED",
-      message: `Could not parse locations.yml: ${err instanceof Error ? err.message : String(err)}`,
+      message: `Could not parse locations.yml: ${safeErrorMessage(err)}`,
       path,
     });
     return;
@@ -339,7 +346,13 @@ function checkWorkspacesYmlShape(
   let raw: string;
   try {
     raw = readFileSync(path, "utf8");
-  } catch {
+  } catch (err) {
+    warnings.push({
+      level: "warning",
+      code: "WORKSPACES_YML_READ_FAILED",
+      message: `workspaces.yml exists but could not be read: ${safeErrorMessage(err)}. Check file permissions.`,
+      path,
+    });
     return;
   }
   let parsed: unknown;
@@ -349,7 +362,7 @@ function checkWorkspacesYmlShape(
     warnings.push({
       level: "warning",
       code: "WORKSPACES_YML_PARSE_FAILED",
-      message: `Could not parse workspaces.yml: ${err instanceof Error ? err.message : String(err)}`,
+      message: `Could not parse workspaces.yml: ${safeErrorMessage(err)}`,
       path,
     });
     return;
@@ -450,7 +463,13 @@ function checkWorkspacesYmlGitignore(
   } else {
     try {
       contents = readFileSync(gitignorePath, "utf8");
-    } catch {
+    } catch (err) {
+      warnings.push({
+        level: "warning",
+        code: "GITIGNORE_READ_FAILED",
+        message: `.gitignore exists but could not be read: ${safeErrorMessage(err)}. Cannot confirm whether workspaces.yml is ignored — check file permissions.`,
+        path: gitignorePath,
+      });
       return;
     }
   }
@@ -503,12 +522,18 @@ export function readLocationNames(projectPath: string): string[] {
   try {
     raw = readFileSync(locationsPath, "utf8");
   } catch {
+    // Intentional: callers needing the read/parse failure surfaced go through
+    // checkLocationsYml, which emits LOCATIONS_YML_READ_FAILED /
+    // LOCATIONS_YML_PARSE_FAILED. Cross-ref callers (checkWorkspacesYml) treat
+    // "no declared names" the same as "file missing" and skip the lookup.
     return [];
   }
   let parsed: unknown;
   try {
     parsed = YAML.parse(raw);
   } catch {
+    // Intentional: see comment above — parse failures are reported by
+    // checkLocationsYml, not by this lookup helper.
     return [];
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return [];
@@ -536,6 +561,9 @@ function scanSqlFiles(
     try {
       content = readFileSync(filePath, "utf8");
     } catch {
+      // Intentional: best-effort scan over potentially hundreds of files —
+      // per-file read errors (permissions, unlinked mid-scan) shouldn't block
+      // the preflight. The file is simply skipped.
       continue;
     }
     inspectSqlFile(filePath, content, errors, warnings);
@@ -563,6 +591,8 @@ function collectSqlFiles(directory: string, out: string[]): boolean {
   try {
     names = readdirSync(directory);
   } catch {
+    // Intentional: best-effort traversal. Inaccessible directories are skipped
+    // rather than aborting the whole preflight.
     return false;
   }
   for (const name of names) {
@@ -572,6 +602,8 @@ function collectSqlFiles(directory: string, out: string[]): boolean {
     try {
       stat = statSync(entryPath);
     } catch {
+      // Intentional: a single unstattable entry (broken symlink, permissions)
+      // shouldn't abort the scan. Skip it.
       continue;
     }
     if (stat.isDirectory()) {
@@ -623,6 +655,10 @@ function inspectSqlFile(
  * separate braces around each OR operand joined by the `OR` keyword:
  * `{ A } OR { B }`. The combined form silently matches zero nodes with no
  * error. (See `parseJobSelector` grammar in src/services/jobs/selector-parser.ts.)
+ *
+ * Catches the footgun in any brace pair, not just when it is the whole
+ * selector — `{ A } OR { B || C }` and `{ X || Y } OR { location: SRC name: Z }`
+ * would otherwise pass preflight while silently dropping the bad term.
  */
 function checkSelector(
   selector: string | undefined,
@@ -631,14 +667,17 @@ function checkSelector(
   if (!selector) return;
   const trimmed = selector.trim();
   if (!trimmed) return;
-  // A single brace pair containing `||` is always wrong.
-  const singlePairWithOr = /^{[^{}]*\|\|[^{}]*}$/;
-  if (singlePairWithOr.test(trimmed)) {
+  // Strip quoted strings so legitimate quoted names like
+  // `{ subgraph: "A||B" }` don't false-positive.
+  const withoutQuotes = trimmed.replace(/"[^"]*"|'[^']*'/g, "");
+  // Any brace pair (top-level or one of several) that contains `||` is wrong.
+  const bracePairWithOr = /\{[^{}]*\|\|[^{}]*\}/;
+  if (bracePairWithOr.test(withoutQuotes)) {
     errors.push({
       level: "error",
       code: "SELECTOR_COMBINED_OR",
       message:
-        `Selector "${trimmed}" uses \`{ A || B }\` form which silently matches zero nodes. Use \`{ A } OR { B }\` (separate braces around each OR operand).`,
+        `Selector "${trimmed}" uses \`{ A || B }\` form inside at least one brace pair, which silently matches zero nodes. Use \`{ A } OR { B }\` (separate braces around each OR operand).`,
     });
   }
 }

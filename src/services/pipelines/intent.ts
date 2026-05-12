@@ -1,6 +1,6 @@
 import { type CoalesceClient } from "../../client.js";
-import { getWorkspaceNode } from "../../coalesce/api/nodes.js";
-import { isPlainObject, uniqueInOrder, rethrowNonRecoverableApiError } from "../../utils.js";
+import { getCachedOrFetchWorkspaceNodeDetail } from "../cache/workspace-node-detail-index.js";
+import { isPlainObject, uniqueInOrder, rethrowNonRecoverableApiError, safeErrorMessage } from "../../utils.js";
 import {
   normalizeSqlIdentifier,
   getColumnNamesFromNode,
@@ -226,13 +226,14 @@ export async function buildPipelinePlanFromIntent(
 
         const locationName = entity.resolvedLocationName;
         if (!locationName) {
+          // One precondition (no location) → one warning + one openQuestion.
+          // Previously two consecutive `if (!locationName)` blocks pushed
+          // overlapping messages on every loop iteration, doubling agent
+          // output for the same fact.
           warnings.push(
             `Node "${entity.resolvedNodeName}" has no location name. ` +
             `Specify a locationName parameter or ensure the source node has a location assigned.`
           );
-        }
-
-        if (!locationName) {
           openQuestions.push(
             `Node "${entity.resolvedNodeName}" has no location assigned. ` +
             `Specify a locationName or assign a storage location to the source node before building the pipeline.`
@@ -249,16 +250,17 @@ export async function buildPipelinePlanFromIntent(
         // Fetch the predecessor node for column passthrough
         if (!predecessorNodesByPlanID.has(entity.resolvedNodeID)) {
           try {
-            const node = await getWorkspaceNode(client, {
-              workspaceID: params.workspaceID,
-              nodeID: entity.resolvedNodeID,
-            });
+            const node = await getCachedOrFetchWorkspaceNodeDetail(
+              client,
+              params.workspaceID,
+              entity.resolvedNodeID
+            );
             if (isPlainObject(node)) {
               predecessorNodesByPlanID.set(entity.resolvedNodeID, node);
             }
           } catch (error) {
             rethrowNonRecoverableApiError(error);
-            const reason = error instanceof Error ? error.message : String(error);
+            const reason = safeErrorMessage(error);
             warnings.push(
               `Could not fetch predecessor node "${entity.resolvedNodeName}" (${entity.resolvedNodeID}) — ${reason}. ` +
               `Column passthrough will not be available for this source.`

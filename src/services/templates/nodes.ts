@@ -1,5 +1,5 @@
 import { sanitizeNodeDefinitionSqlOverridePolicy } from "../policies/sql-override.js";
-import { isPlainObject } from "../../utils.js";
+import { isPlainObject, asString } from "../../utils.js";
 import { deepClone } from "../shared/node-helpers.js";
 
 export type NodeDefinitionTemplateOptions = {
@@ -58,10 +58,6 @@ export type TemplateComparisonResult = {
   }>;
 };
 
-function getString(value: unknown): string | null {
-  return typeof value === "string" ? value : null;
-}
-
 function getFirstOptionValue(value: unknown): unknown {
   if (!Array.isArray(value) || value.length === 0) {
     return undefined;
@@ -82,7 +78,7 @@ function inferDefaultValue(item: Record<string, unknown>): unknown {
     return deepClone(item.default);
   }
 
-  const type = getString(item.type);
+  const type = asString(item.type);
   switch (type) {
     case "materializationSelector":
       return getFirstOptionValue(item.options) ?? "table";
@@ -104,8 +100,8 @@ function inferDefaultValue(item: Record<string, unknown>): unknown {
 function inferTargetMappings(
   item: Record<string, unknown>
 ): InferredTargetMapping[] {
-  const type = getString(item.type);
-  const attributeName = getString(item.attributeName);
+  const type = asString(item.type);
+  const attributeName = asString(item.attributeName);
 
   switch (type) {
     case "materializationSelector": {
@@ -220,6 +216,50 @@ function getByPath(source: Record<string, unknown>, path: string): unknown {
   return current;
 }
 
+function deepEqual(a: unknown, b: unknown): boolean {
+  if (a === b) {
+    return true;
+  }
+
+  if (typeof a !== typeof b) {
+    return false;
+  }
+
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) {
+      return false;
+    }
+    for (let index = 0; index < a.length; index += 1) {
+      if (!deepEqual(a[index], b[index])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  if (isPlainObject(a)) {
+    if (!isPlainObject(b)) {
+      return false;
+    }
+    const aKeys = Object.keys(a);
+    const bKeys = Object.keys(b);
+    if (aKeys.length !== bKeys.length) {
+      return false;
+    }
+    for (const key of aKeys) {
+      if (!Object.prototype.hasOwnProperty.call(b, key)) {
+        return false;
+      }
+      if (!deepEqual(a[key], b[key])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  return false;
+}
+
 export function buildSetWorkspaceNodeTemplateFromDefinition(
   nodeDefinition: Record<string, unknown>,
   options: NodeDefinitionTemplateOptions = {}
@@ -239,7 +279,7 @@ export function buildSetWorkspaceNodeTemplateFromDefinition(
   const warnings: string[] = [...sanitizedDefinition.warnings];
 
   configGroups.forEach((group, groupIndex) => {
-    const groupName = getString(group.groupName);
+    const groupName = asString(group.groupName);
     const items = Array.isArray(group.items) ? group.items.filter(isPlainObject) : [];
 
     items.forEach((item, itemIndex) => {
@@ -251,19 +291,19 @@ export function buildSetWorkspaceNodeTemplateFromDefinition(
           groupIndex,
           itemIndex,
           groupName,
-          itemType: getString(item.type),
-          displayName: getString(item.displayName),
-          attributeName: getString(item.attributeName),
+          itemType: asString(item.type),
+          displayName: asString(item.displayName),
+          attributeName: asString(item.attributeName),
           targetPath,
           defaultValue,
-          enableIf: getString(item.enableIf),
+          enableIf: asString(item.enableIf),
           note,
         };
         fieldMappings.push(mapping);
 
         if (!targetPath) {
           warnings.push(
-            `Config item ${groupIndex}.${itemIndex} (${getString(item.type) ?? "unknown"}) does not map cleanly to set_workspace_node body fields.`
+            `Config item ${groupIndex}.${itemIndex} (${asString(item.type) ?? "unknown"}) does not map cleanly to set_workspace_node body fields.`
           );
           return;
         }
@@ -293,10 +333,10 @@ export function buildSetWorkspaceNodeTemplateFromDefinition(
     });
   });
 
-  const capitalized = getString(sanitizedDefinition.nodeDefinition.capitalized);
-  const short = getString(sanitizedDefinition.nodeDefinition.short);
-  const plural = getString(sanitizedDefinition.nodeDefinition.plural);
-  const tagColor = getString(sanitizedDefinition.nodeDefinition.tagColor);
+  const capitalized = asString(sanitizedDefinition.nodeDefinition.capitalized);
+  const short = asString(sanitizedDefinition.nodeDefinition.short);
+  const plural = asString(sanitizedDefinition.nodeDefinition.plural);
+  const tagColor = asString(sanitizedDefinition.nodeDefinition.tagColor);
   const defaultNodeName =
     options.nodeName ??
     (short ? `${short}_NODE` : capitalized ? `${capitalized.toUpperCase()}_NODE` : "NEW_NODE");
@@ -372,10 +412,9 @@ export function compareGeneratedTemplateToWorkspaceNode(
         targetPath,
         inferredDefault,
         actualValue,
-        status:
-          JSON.stringify(actualValue) === JSON.stringify(inferredDefault)
-            ? ("matched" as const)
-            : ("mismatched" as const),
+        status: deepEqual(actualValue, inferredDefault)
+          ? ("matched" as const)
+          : ("mismatched" as const),
       };
     });
 

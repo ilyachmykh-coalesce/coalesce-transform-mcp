@@ -370,7 +370,10 @@ Set `COALESCE_MCP_SKILLS_DIR` to make skills editable on disk. Each skill resolv
 **Jobs, subgraphs, runs**
 
 - **`list_environment_jobs`** - List all jobs for an environment
+- **`find_jobs_by_name`** - Fuzzy-match environment jobs by name and return each match with its recent runs
+- **`get_job_run_details_by_name`** - Fuzzy-match one environment job by name and return its latest run details + results
 - **`get_environment_job`** - Get details of a specific job
+- **`list_job_nodes`** - Resolve a workspace job's selectors into concrete nodes, grouped by subgraph
 - **`get_workspace_subgraph`** - Get details of a specific subgraph by UUID (the public API has no subgraph list endpoint — look up UUIDs via the repo's `subgraphs/` folder or the local cache populated on create)
 - **`list_runs`** - List runs with optional filters
 - **`get_run`** - Get details of a specific run
@@ -438,6 +441,12 @@ Set `COALESCE_MCP_SKILLS_DIR` to make skills editable on disk. Each skill resolv
 - **`complete_node_configuration`** - Intelligently complete a node's configuration by analyzing context
 - **`apply_join_condition`** - Auto-generate and write a FROM/JOIN/ON clause for a multi-predecessor node
 - **`convert_join_to_aggregation`** - Convert a join-style node into an aggregated fact-style node
+
+**Disk ↔ cloud round-trip**
+
+- **`serialize_workspace_node_to_disk_yaml`** - Convert a cloud workspace node to the on-disk `nodes/*.yml` shape coa reads (drop into a coa project for dry-run rendering)
+- **`parse_disk_node_to_workspace_body`** - Convert an on-disk coa node YAML back into a cloud workspace-node body for `set_workspace_node` / `update_workspace_node`
+- **`apply_sql_to_workspace_node`** - Round-trip user edits on rendered DDL/DML SQL (`coa_dry_run_create` / `coa_dry_run_run` output) back into a cloud node — column diff, source-mapping inference, GROUP BY / ORDER BY / LIMIT, INSERT-target rename
 
 **Subgraphs & jobs**
 
@@ -550,6 +559,7 @@ Set `COALESCE_MCP_SKILLS_DIR` to make skills editable on disk. Each skill resolv
 - **`personalize_skills`** - Export bundled skill files to a local directory for customization
 - **`diagnose_setup`** - Stateless probe reporting configured setup pieces; pairs with the `/coalesce-setup` MCP prompt
 - 🧰 **`coa_doctor`** - Check config, credentials, and warehouse connectivity end-to-end for a local project
+- 🧰 **`coa_bootstrap_workspaces`** ⚠️ - Run `coa doctor --fix` to write a starter `workspaces.yml` from `locations.yml` (placeholder values — user must edit before running warehouse operations)
 - 🧰 **`coa_describe`** - Fetch a section of COA's self-describing documentation by topic + optional subtopic (also available as `coalesce://coa/describe/*` resources)
 
 </details>
@@ -737,6 +747,11 @@ If `~/.coa/config` doesn't exist the server runs env-only - startup never fails 
 | `COALESCE_MCP_AUTO_CACHE_MAX_BYTES` | JSON size threshold before auto-caching to disk. | `32768` |
 | `COALESCE_MCP_LINEAGE_TTL_MS` | In-memory lineage cache TTL in milliseconds. | `1800000` |
 | `COALESCE_MCP_MAX_REQUEST_BODY_BYTES` | Max outbound API request body size. | `524288` |
+| `COALESCE_MCP_REQUEST_TIMEOUT_MS` | Default per-request timeout for Coalesce API calls. Raise on large workspaces where paginated reads exceed the default. | `60000` |
+| `COALESCE_MCP_DETAIL_FETCH_TIMEOUT_MS` | Per-page timeout for detail=true paginated fetches of large node lists. | `180000` |
+| `COALESCE_MCP_INVENTORY_CACHE_TTL_MS` | In-memory TTL for the workspace node-type inventory. Set to `0` to disable. | `300000` |
+| `COALESCE_MCP_NODE_INDEX_CACHE_TTL_MS` | In-memory TTL for the workspace node-index (id/name/type/location) cache used by SQL- and intent-ref resolution. Set to `0` to disable. | `300000` |
+| `COALESCE_MCP_NODE_DETAIL_CACHE_TTL_MS` | In-memory TTL for the workspace node-detail (full body) cache used by review and predecessor lookups. Set to `0` to disable. | `300000` |
 | `COALESCE_MCP_READ_ONLY` | When `true`, hides all write/mutation tools during registration. Only read, list, search, cache, analyze, review, diagnose, and plan tools are exposed. | `false` |
 | `COALESCE_MCP_SKILLS_DIR` | Directory for customizable AI skill resources. When set, reads context resources from this directory and seeds defaults on first run. Users can augment or override any skill. | — |
 <!-- ENV_METADATA_CORE_TABLE_END -->
@@ -859,8 +874,8 @@ Three layers prevent destructive surprises. See [docs/safety-model.md](docs/safe
 
 Issues and PRs welcome.
 
-- 🐛 **Bug reports** - [open an issue](https://github.com/coalesceio/coalesce-transform-mcp/issues/new?labels=bug)
-- 💡 **Feature requests** - [start a discussion](https://github.com/coalesceio/coalesce-transform-mcp/discussions)
+- 🐛 **Bug reports** - [open an issue](https://github.com/Coalesce-Software-Inc/coalesce-transform-mcp/issues/new?labels=bug)
+- 💡 **Feature requests** - [start a discussion](https://github.com/Coalesce-Software-Inc/coalesce-transform-mcp/discussions)
 
 ## License
 

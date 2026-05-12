@@ -3,15 +3,15 @@
   "name": "io.github.jessemarshall/coalesce-transform",
   "description": "MCP server for managing Coalesce Transform workspaces, nodes, pipelines, and runs.",
   "repository": {
-    "url": "https://github.com/jessemarshall/coalesce-transform-mcp",
+    "url": "https://github.com/Coalesce-Software-Inc/coalesce-transform-mcp",
     "source": "github"
   },
-  "version": "0.7.2",
+  "version": "0.9.0-preview.4",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "coalesce-transform-mcp",
-      "version": "0.7.2",
+      "version": "0.9.0-preview.4",
       "transport": {
         "type": "stdio"
       },
@@ -78,6 +78,41 @@
           "format": "string",
           "isSecret": false,
           "name": "COALESCE_MCP_MAX_REQUEST_BODY_BYTES"
+        },
+        {
+          "description": "Default per-request timeout for Coalesce API calls. Raise on large workspaces where paginated reads exceed the default. Defaults to 60000.",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false,
+          "name": "COALESCE_MCP_REQUEST_TIMEOUT_MS"
+        },
+        {
+          "description": "Per-page timeout for detail=true paginated fetches of large node lists. Defaults to 180000.",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false,
+          "name": "COALESCE_MCP_DETAIL_FETCH_TIMEOUT_MS"
+        },
+        {
+          "description": "In-memory TTL for the workspace node-type inventory. Set to `0` to disable. Defaults to 300000.",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false,
+          "name": "COALESCE_MCP_INVENTORY_CACHE_TTL_MS"
+        },
+        {
+          "description": "In-memory TTL for the workspace node-index (id/name/type/location) cache used by SQL- and intent-ref resolution. Set to `0` to disable. Defaults to 300000.",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false,
+          "name": "COALESCE_MCP_NODE_INDEX_CACHE_TTL_MS"
+        },
+        {
+          "description": "In-memory TTL for the workspace node-detail (full body) cache used by review and predecessor lookups. Set to `0` to disable. Defaults to 300000.",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false,
+          "name": "COALESCE_MCP_NODE_DETAIL_CACHE_TTL_MS"
         },
         {
           "description": "When `true`, hides all write/mutation tools during registration. Only read, list, search, cache, analyze, review, diagnose, and plan tools are exposed. Defaults to false.",

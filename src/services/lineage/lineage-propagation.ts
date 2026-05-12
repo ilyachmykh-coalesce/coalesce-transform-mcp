@@ -5,10 +5,10 @@ import { CACHE_DIR_NAME, getCacheBaseDir } from "../../cache-dir.js";
 import type { LineageCacheEntry } from "./lineage-cache.js";
 import { invalidateLineageCache } from "./lineage-cache.js";
 import { walkColumnLineage } from "./lineage-traversal.js";
-import { setWorkspaceNode } from "../../coalesce/api/nodes.js";
+import { setWorkspaceNodeAndInvalidate } from "../workspace/mutations.js";
 import { buildUpdatedWorkspaceNodeBody } from "../workspace/node-update-helpers.js";
 import { validatePathSegment } from "../../coalesce/types.js";
-import { isPlainObject } from "../../utils.js";
+import { isPlainObject, safeErrorMessage } from "../../utils.js";
 import type { WorkflowProgressReporter } from "../../workflows/progress.js";
 
 export type PropagationChange = {
@@ -84,13 +84,13 @@ async function rollbackPreparedNodeUpdates(
 
   for (const update of [...appliedUpdates].reverse()) {
     try {
-      await setWorkspaceNode(client, {
+      await setWorkspaceNodeAndInvalidate(client, {
         workspaceID,
         nodeID: validatePathSegment(update.nodeID, "nodeID"),
         body: update.originalBody,
       });
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = safeErrorMessage(error);
       rollbackErrors.push(...expandNodeError(
         update,
         `Rollback failed after propagation error: ${message}`
@@ -239,7 +239,7 @@ export async function propagateColumnChange(
         affectedColumns,
       });
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = safeErrorMessage(error);
       for (const entry of nodeEntries) {
         prepareErrors.push({ nodeID: entry.nodeID, columnID: entry.columnID, message });
       }
@@ -296,7 +296,7 @@ export async function propagateColumnChange(
     writeFileSync(snapshotPath, JSON.stringify(diskSnapshot, null, 2));
   } catch (err) {
     // Snapshot write failure should not block propagation
-    const reason = err instanceof Error ? err.message : String(err);
+    const reason = safeErrorMessage(err);
     process.stderr.write(`Warning: failed to write pre-mutation snapshot to disk: ${reason}\n`);
     snapshotPath = undefined;
   }
@@ -310,7 +310,7 @@ export async function propagateColumnChange(
     await emitProgress("Applying", update.nodeName, i, prepared.length);
 
     try {
-      await setWorkspaceNode(client, {
+      await setWorkspaceNodeAndInvalidate(client, {
         workspaceID: safeWorkspaceID,
         nodeID: validatePathSegment(update.nodeID, "nodeID"),
         body: update.body,
@@ -318,7 +318,7 @@ export async function propagateColumnChange(
 
       appliedUpdates.push(update);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = safeErrorMessage(error);
       writeErrors.push(...expandNodeError(update, message));
       const rollbackErrors = await rollbackPreparedNodeUpdates(client, safeWorkspaceID, appliedUpdates);
       const rollbackFailedNodeIDs = new Set(rollbackErrors.map((entry) => entry.nodeID));

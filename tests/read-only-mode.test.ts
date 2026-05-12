@@ -37,6 +37,8 @@ const READ_ONLY_TOOLS = [
   "analyze_workspace_patterns",
   "list_workspace_node_types",
   "list_environment_jobs",
+  "find_jobs_by_name",
+  "get_job_run_details_by_name",
   "get_environment_job",
   "list_job_nodes",
   "get_workspace_subgraph",

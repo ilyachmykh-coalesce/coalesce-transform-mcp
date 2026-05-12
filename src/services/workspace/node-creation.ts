@@ -1,11 +1,10 @@
 import { type CoalesceClient } from "../../client.js";
 import {
   getWorkspaceNode,
-  setWorkspaceNode,
   createWorkspaceNode,
 } from "../../coalesce/api/nodes.js";
 import { assertNoSqlOverridePayload } from "../policies/sql-override.js";
-import { isPlainObject, uniqueInOrder, rethrowNonRecoverableApiError } from "../../utils.js";
+import { isPlainObject, uniqueInOrder, rethrowNonRecoverableApiError, safeErrorMessage } from "../../utils.js";
 import { inferFamily } from "../pipelines/node-type-selection.js";
 import {
   getNodeColumnCount,
@@ -22,6 +21,7 @@ import {
 import {
   buildPredecessorSummary,
   buildJoinSuggestions,
+  getReferencedPredecessorNodeIDs,
   type JoinSuggestion,
 } from "./join-helpers.js";
 import {
@@ -30,13 +30,25 @@ import {
   assertNotSourceNodeType,
   mergeWorkspaceNodeChanges,
   buildUpdatedWorkspaceNodeBody,
-  type WorkspaceNodeChanges,
 } from "./node-update-helpers.js";
 import {
   updateWorkspaceNode,
   replaceWorkspaceNodeColumns,
+  setWorkspaceNodeAndInvalidate,
 } from "./mutations.js";
 import { convertJoinToAggregation } from "./join-operations.js";
+import {
+  isUniqueStorageLocationNameError,
+  recoverFromUniqueNameError,
+  findExistingNodeForCreation,
+  type DuplicateNodeResult,
+} from "./duplicate-detection.js";
+import { invalidateWorkspaceInventory } from "../cache/workspace-inventory.js";
+import { invalidateWorkspaceNodeIndex } from "../cache/workspace-node-index.js";
+import {
+  getCachedOrFetchWorkspaceNodeDetail,
+  invalidateWorkspaceNodeDetailIndex,
+} from "../cache/workspace-node-detail-index.js";
 
 type ScratchNodeCompletionLevel = "created" | "named" | "configured";
 
@@ -187,9 +199,8 @@ function buildScratchNodeNextSteps(
   const steps: string[] = [];
   const family = inferFamily([nodeType]);
 
-  // Naming convention
   const currentName = typeof node.name === "string" ? node.name : "";
-  if (!currentName || currentName === nodeType || /^[A-Z]+_\d+$/.test(currentName)) {
+  if (shouldSuggestNamingConvention(currentName, nodeType)) {
     steps.push(`Name this node following conventions: ${suggestNamingConvention(family)}`);
   }
 
@@ -202,21 +213,8 @@ function buildScratchNodeNextSteps(
     );
   }
 
-  // Family-specific guidance
-  if (family === "fact" || family === "dimension") {
-    steps.push(
-      `Verify materialization: ${family === "fact" ? "Fact" : "Dimension"} nodes should typically materialize as tables, not views. ` +
-      "Check that materializationType is 'table' in the config."
-    );
-    if (family === "dimension") {
-      steps.push(
-        "For dimensions: identify the business key (natural key from the source system) and mark it isBusinessKey = true. " +
-        "If this is a slowly changing dimension (SCD Type 2), ensure START_DATE/END_DATE/IS_CURRENT columns exist."
-      );
-    }
-  }
+  steps.push(...buildFamilyMaterializationGuidance(family, 0));
 
-  // Verification
   steps.push(
     "Verify the node: call get_workspace_node to confirm columns and config are correct before proceeding."
   );
@@ -224,7 +222,60 @@ function buildScratchNodeNextSteps(
   return steps;
 }
 
+function resolveTargetName(params: {
+  name?: string;
+  changes?: Record<string, unknown>;
+}): string | undefined {
+  if (params.name && params.name.trim().length > 0) return params.name;
+  return params.changes ? getRequestedNodeName(params.changes) : undefined;
+}
+
 export async function createWorkspaceNodeFromScratch(
+  client: CoalesceClient,
+  params: {
+    workspaceID: string;
+    nodeType: string;
+    completionLevel?: ScratchNodeCompletionLevel;
+    name?: string;
+    description?: string;
+    storageLocations?: unknown[];
+    config?: Record<string, unknown>;
+    metadata?: Record<string, unknown>;
+    changes?: Record<string, unknown>;
+    repoPath?: string;
+    goal?: string;
+  }
+): Promise<unknown> {
+  const targetName = resolveTargetName(params);
+  const targetLocation = extractRequestedLocationName(params.changes);
+
+  if (targetName) {
+    const preflight = await findExistingNodeForCreation(client, {
+      workspaceID: params.workspaceID,
+      name: targetName,
+      locationName: targetLocation,
+      nodeType: params.nodeType,
+    });
+    if (preflight) return preflight;
+  }
+
+  try {
+    return await createWorkspaceNodeFromScratchInner(client, params);
+  } catch (error) {
+    if (!isUniqueStorageLocationNameError(error)) throw error;
+    if (!targetName) throw error;
+    const recovered = await recoverFromUniqueNameError(client, {
+      workspaceID: params.workspaceID,
+      name: targetName,
+      locationName: targetLocation,
+      nodeType: params.nodeType,
+    });
+    if (recovered) return recovered;
+    throw error;
+  }
+}
+
+async function createWorkspaceNodeFromScratchInner(
   client: CoalesceClient,
   params: {
     workspaceID: string;
@@ -266,6 +317,9 @@ export async function createWorkspaceNodeFromScratch(
     workspaceID: params.workspaceID,
     nodeType: params.nodeType,
   });
+  invalidateWorkspaceInventory(params.workspaceID);
+  invalidateWorkspaceNodeIndex(params.workspaceID);
+  invalidateWorkspaceNodeDetailIndex(params.workspaceID);
 
   if (!isPlainObject(created) || typeof created.id !== "string") {
     throw new Error("Workspace node creation did not return a node ID");
@@ -284,7 +338,7 @@ export async function createWorkspaceNodeFromScratch(
   if (Object.keys(scratchChanges).length > 0) {
     const body = buildUpdatedWorkspaceNodeBody(createdNode, scratchChanges);
 
-    await setWorkspaceNode(client, {
+    await setWorkspaceNodeAndInvalidate(client, {
       workspaceID: params.workspaceID,
       nodeID: created.id,
       body,
@@ -342,6 +396,57 @@ export async function createWorkspaceNodeFromScratch(
 }
 
 
+// Single source of truth for the placeholder-name pattern. The COA UI emits
+// names like "Stage_42" / "Dimension_7" before the user renames a node, and
+// agents may also leave the bare nodeType as the name. Both branches of node
+// creation (scratch and predecessor-based) need the same predicate so their
+// nextSteps stay in sync.
+const PLACEHOLDER_NAME_PATTERN = /^[A-Z]+_\d+$/;
+
+export function shouldSuggestNamingConvention(
+  currentName: string,
+  nodeType: string
+): boolean {
+  return (
+    !currentName ||
+    currentName === nodeType ||
+    PLACEHOLDER_NAME_PATTERN.test(currentName)
+  );
+}
+
+// Family-specific materialization + business-key/grain guidance shared between
+// the scratch and predecessor-based node-creation flows. Grain guidance only
+// applies to multi-predecessor fact tables (predecessorCount > 1) — scratch
+// nodes always pass 0.
+export function buildFamilyMaterializationGuidance(
+  family: string,
+  predecessorCount: number
+): string[] {
+  if (family !== "fact" && family !== "dimension") return [];
+
+  const steps: string[] = [
+    `Verify materialization: ${family === "fact" ? "Fact" : "Dimension"} nodes should typically materialize as tables, not views. ` +
+    "Check that materializationType is 'table' in the config.",
+  ];
+
+  if (family === "fact" && predecessorCount > 1) {
+    steps.push(
+      "For fact tables: define the grain (the set of columns that uniquely identify each row). " +
+      "These grain columns become your GROUP BY columns in convert_join_to_aggregation. " +
+      "Mark them as isBusinessKey = true."
+    );
+  }
+
+  if (family === "dimension") {
+    steps.push(
+      "For dimensions: identify the business key (natural key from the source system) and mark it isBusinessKey = true. " +
+      "If this is a slowly changing dimension (SCD Type 2), ensure START_DATE/END_DATE/IS_CURRENT columns exist."
+    );
+  }
+
+  return steps;
+}
+
 export function suggestNamingConvention(family: string): string {
   const conventions: Record<string, string> = {
     stage: "STG_<SOURCE_NAME> (e.g., STG_CUSTOMERS, STG_ORDERS)",
@@ -365,9 +470,8 @@ export function buildPostCreationNextSteps(
   const steps: string[] = [];
   const family = inferFamily([nodeType]);
 
-  // Naming convention
   const currentName = typeof node.name === "string" ? node.name : "";
-  if (!currentName || currentName === nodeType || /^[A-Z]+_\d+$/.test(currentName)) {
+  if (shouldSuggestNamingConvention(currentName, nodeType)) {
     steps.push(`Name this node following conventions: ${suggestNamingConvention(family)}`);
   }
 
@@ -397,26 +501,7 @@ export function buildPostCreationNextSteps(
     }
   }
 
-  // Family-specific guidance
-  if (family === "fact" || family === "dimension") {
-    steps.push(
-      `Verify materialization: ${family === "fact" ? "Fact" : "Dimension"} nodes should typically materialize as tables, not views. ` +
-      "Check that materializationType is 'table' in the config."
-    );
-    if (family === "fact" && predecessorCount > 1) {
-      steps.push(
-        "For fact tables: define the grain (the set of columns that uniquely identify each row). " +
-        "These grain columns become your GROUP BY columns in convert_join_to_aggregation. " +
-        "Mark them as isBusinessKey = true."
-      );
-    }
-    if (family === "dimension") {
-      steps.push(
-        "For dimensions: identify the business key (natural key from the source system) and mark it isBusinessKey = true. " +
-        "If this is a slowly changing dimension (SCD Type 2), ensure START_DATE/END_DATE/IS_CURRENT columns exist."
-      );
-    }
-  }
+  steps.push(...buildFamilyMaterializationGuidance(family, predecessorCount));
 
   // Single predecessor: simpler guidance
   if (predecessorCount === 1) {
@@ -452,6 +537,62 @@ export async function createWorkspaceNodeFromPredecessor(
     /** Aggregate columns. Must be provided with `groupByColumns`. */
     aggregates?: Array<{ name: string; function: string; expression: string; description?: string }>;
     /** JOIN type for aggregation nodes. Only used with groupByColumns/aggregates. */
+    joinType?: "INNER JOIN" | "LEFT JOIN" | "RIGHT JOIN" | "FULL OUTER JOIN";
+  }
+): Promise<unknown> {
+  const targetName = resolveTargetName({ changes: params.changes });
+  const targetLocation = extractRequestedLocationName(params.changes);
+
+  if (targetName) {
+    const preflight: DuplicateNodeResult | null = await findExistingNodeForCreation(
+      client,
+      {
+        workspaceID: params.workspaceID,
+        name: targetName,
+        locationName: targetLocation,
+        nodeType: params.nodeType,
+      }
+    );
+    if (preflight) return preflight;
+  }
+
+  try {
+    return await createWorkspaceNodeFromPredecessorInner(client, params);
+  } catch (error) {
+    if (!isUniqueStorageLocationNameError(error)) throw error;
+    if (!targetName) throw error;
+    const recovered = await recoverFromUniqueNameError(client, {
+      workspaceID: params.workspaceID,
+      name: targetName,
+      locationName: targetLocation,
+      nodeType: params.nodeType,
+    });
+    if (recovered) return recovered;
+    throw error;
+  }
+}
+
+function extractRequestedLocationName(
+  changes: Record<string, unknown> | undefined
+): string | null {
+  if (!changes) return null;
+  const value = changes.locationName;
+  return typeof value === "string" && value.trim().length > 0 ? value : null;
+}
+
+async function createWorkspaceNodeFromPredecessorInner(
+  client: CoalesceClient,
+  params: {
+    workspaceID: string;
+    nodeType: string;
+    predecessorNodeIDs: string[];
+    changes?: Record<string, unknown>;
+    repoPath?: string;
+    goal?: string;
+    columns?: Array<{ name: string; transform?: string; dataType?: string; description?: string }>;
+    whereCondition?: string;
+    groupByColumns?: string[];
+    aggregates?: Array<{ name: string; function: string; expression: string; description?: string }>;
     joinType?: "INNER JOIN" | "LEFT JOIN" | "RIGHT JOIN" | "FULL OUTER JOIN";
   }
 ): Promise<unknown> {
@@ -498,10 +639,11 @@ export async function createWorkspaceNodeFromPredecessor(
     }),
     Promise.all(
       effectivePredecessorNodeIDs.map(async (nodeID) => {
-        const predecessor = await getWorkspaceNode(client, {
-          workspaceID: params.workspaceID,
-          nodeID,
-        });
+        const predecessor = await getCachedOrFetchWorkspaceNodeDetail(
+          client,
+          params.workspaceID,
+          nodeID
+        );
         if (!isPlainObject(predecessor)) {
           throw new Error(
             `Predecessor node response was not an object for nodeID ${nodeID}`
@@ -519,6 +661,9 @@ export async function createWorkspaceNodeFromPredecessor(
     nodeType: params.nodeType,
     predecessorNodeIDs: effectivePredecessorNodeIDs,
   });
+  invalidateWorkspaceInventory(params.workspaceID);
+  invalidateWorkspaceNodeIndex(params.workspaceID);
+  invalidateWorkspaceNodeDetailIndex(params.workspaceID);
 
   if (!isPlainObject(created) || typeof created.id !== "string") {
     throw new Error("Workspace node creation did not return a node ID");
@@ -582,7 +727,7 @@ export async function createWorkspaceNodeFromPredecessor(
   if (params.changes && Object.keys(params.changes).length > 0) {
     const body = buildUpdatedWorkspaceNodeBody(createdNode, params.changes);
 
-    await setWorkspaceNode(client, {
+    await setWorkspaceNodeAndInvalidate(client, {
       workspaceID: params.workspaceID,
       nodeID: created.id,
       body,
@@ -643,7 +788,7 @@ export async function createWorkspaceNodeFromPredecessor(
         resultNode = await getWorkspaceNode(client, { workspaceID: params.workspaceID, nodeID: created.id });
       } catch (error) {
         rethrowNonRecoverableApiError(error);
-        const reason = error instanceof Error ? error.message : String(error);
+        const reason = safeErrorMessage(error);
         process.stderr.write(`[createWorkspaceNodeFromPredecessor] Re-fetch after config completion skip failed: ${reason}\n`);
         resultNode = createdNode;
         nodeDataStale = true;
@@ -662,6 +807,3 @@ export async function createWorkspaceNodeFromPredecessor(
     ...(nodeDataStale ? { warning: "Node was created successfully but re-fetch failed after config completion was skipped. The returned node data may not reflect the current server state." } : {}),
   };
 }
-
-// Re-import for use in createWorkspaceNodeFromPredecessor
-import { getReferencedPredecessorNodeIDs } from "./join-helpers.js";

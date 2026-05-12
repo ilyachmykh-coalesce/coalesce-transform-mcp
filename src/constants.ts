@@ -7,10 +7,26 @@
 
 export const DEFAULT_PAGE_SIZE = 250;
 
+/** Defense-in-depth cap on pagination loops. The seen-cursors check catches
+ *  perfect cycles, but an API returning unique cursors indefinitely (bug or
+ *  misbehavior) would otherwise exhaust memory or fill the disk before any
+ *  error trips. Applied uniformly to every pagination call site. */
+export const MAX_PAGES = 500;
+
 // ── Timeouts ──────────────────────────────────────────────────────────────────
 
-/** Per-page timeout for detail=true API fetches (2 minutes). */
-export const DETAIL_FETCH_TIMEOUT_MS = 120_000;
+const DEFAULT_DETAIL_FETCH_TIMEOUT_MS = 180_000;
+
+/** Per-page timeout (ms) for detail=true API fetches. Evaluated per call so
+ *  tests (and at-runtime env changes) can override. Override via
+ *  COALESCE_MCP_DETAIL_FETCH_TIMEOUT_MS. */
+export function getDetailFetchTimeoutMs(): number {
+  const raw = process.env.COALESCE_MCP_DETAIL_FETCH_TIMEOUT_MS;
+  if (!raw) return DEFAULT_DETAIL_FETCH_TIMEOUT_MS;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 1) return DEFAULT_DETAIL_FETCH_TIMEOUT_MS;
+  return parsed;
+}
 
 /** One day in milliseconds (24 hours). */
 export const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -20,12 +36,7 @@ export const STALE_SESSION_MS = MS_PER_DAY;
 
 // ── Run status values ────────────────────────────────────────────────────────
 
-/**
- * Re-exported from run-status.ts — single source of truth for all run status values.
- * DOCUMENTED_RUN_STATUSES is the canonical list; RUN_STATUS_VALUES is the alias
- * used by Zod schemas and type definitions outside of the workflow module.
- */
-export { DOCUMENTED_RUN_STATUSES as RUN_STATUS_VALUES } from "./workflows/run-status.js";
+export { DOCUMENTED_RUN_STATUSES } from "./workflows/run-status.js";
 export type { KnownRunStatus as RunStatus } from "./workflows/run-status.js";
 
 // ── Workflow poll / timeout boundaries ────────────────────────────────────────

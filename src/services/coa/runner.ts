@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { resolveCoaBinary, type ResolvedCoaBinary } from "./resolver.js";
+import { safeErrorMessage } from "../../utils.js";
 
 export type RunCoaOptions = {
   /** Working directory — typically the COA project root. */
@@ -85,11 +86,16 @@ export function runCoa(
 
     child.on("error", (err) => {
       clearTimeout(timer);
+      // Spawn-failure cases (ENOENT, EACCES) fire `error` before any stderr
+      // data has arrived. Concatenating with `stderr + "\n" + …` would prefix
+      // a stray newline so the message rendered with a blank first line in
+      // tool output. Only insert the separator when there's prior stderr.
+      const combinedStderr = stderr ? `${stderr}\n${err.message}` : err.message;
       safeResolve({
         exitCode: null,
         timedOut,
         stdout,
-        stderr: stderr + `\n${err.message}`,
+        stderr: combinedStderr,
       });
     });
 
@@ -152,6 +158,6 @@ function attachJson(result: RunCoaResult, stdout: string): void {
   try {
     result.json = JSON.parse(trimmed);
   } catch (err) {
-    result.jsonParseError = err instanceof Error ? err.message : String(err);
+    result.jsonParseError = safeErrorMessage(err);
   }
 }
