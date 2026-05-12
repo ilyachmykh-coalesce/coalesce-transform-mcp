@@ -1,6 +1,6 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.jessemarshall/coalesce-transform",
+  "name": "io.github.coalesce-software-inc/coalesce-transform",
   "description": "MCP server for managing Coalesce Transform workspaces, nodes, pipelines, and runs.",
   "repository": {
     "url": "https://github.com/Coalesce-Software-Inc/coalesce-transform-mcp",
