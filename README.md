@@ -874,8 +874,8 @@ Three layers prevent destructive surprises. See [docs/safety-model.md](docs/safe
 
 Issues and PRs welcome.
 
-- 🐛 **Bug reports** - [open an issue](https://github.com/coalesceio/coalesce-transform-mcp/issues/new?labels=bug)
-- 💡 **Feature requests** - [start a discussion](https://github.com/coalesceio/coalesce-transform-mcp/discussions)
+- 🐛 **Bug reports** - [open an issue](https://github.com/Coalesce-Software-Inc/coalesce-transform-mcp/issues/new?labels=bug)
+- 💡 **Feature requests** - [start a discussion](https://github.com/Coalesce-Software-Inc/coalesce-transform-mcp/discussions)
 
 ## License
 

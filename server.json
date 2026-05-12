@@ -3,7 +3,7 @@
   "name": "io.github.jessemarshall/coalesce-transform",
   "description": "MCP server for managing Coalesce Transform workspaces, nodes, pipelines, and runs.",
   "repository": {
-    "url": "https://github.com/jessemarshall/coalesce-transform-mcp",
+    "url": "https://github.com/Coalesce-Software-Inc/coalesce-transform-mcp",
     "source": "github"
   },
   "version": "0.9.0-preview.3",

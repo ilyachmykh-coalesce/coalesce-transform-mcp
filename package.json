@@ -38,7 +38,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/jessemarshall/coalesce-transform-mcp.git"
+    "url": "https://github.com/Coalesce-Software-Inc/coalesce-transform-mcp.git"
   },
   "license": "MIT",
   "dependencies": {
