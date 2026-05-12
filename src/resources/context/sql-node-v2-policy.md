@@ -2,17 +2,9 @@
 
 **Scope:** this policy governs authoring on a local COA project (the files on disk) — `data.yml`, `nodeTypes/`, and the contents of `nodes/`. It does not change how the workspace API tools (`create_workspace_node_from_*`, `update_workspace_node`, etc.) behave.
 
-> **V2 is ALPHA.** The V2 SQL node shape (`fileVersion: 2` node types + `.sql` nodes) ships in the `@next` COA channel and is not yet GA. It has known rough edges: silent column-reference false positives in `coa validate`, `UNION ALL` silently dropped from the body (use `insertStrategy` config instead), `CREATE TABLE ()` with zero columns on parse errors, and UI/CLI divergence on `isRequired` config fields. Before proceeding with V2, surface this to the user — "V2 is alpha, here's what that means for your project" — and get explicit confirmation. Never opt someone into alpha tooling silently.
+> **V2 status as of COA 7.35:** supported. The two biggest historical risks — config not round-tripping with SQL annotations, and `UNION ALL` getting silently dropped from the body — have been fixed (CD-16972, CD-16981 follow-up). Two rough edges remain (see below). Earlier versions of this policy required an `v2Acknowledged: true` flag on `coa_create` / `coa_run` / `coa_plan`; that flag has been removed. A `V2_DETECTED` preflight warning still attaches to results so agents can surface the remaining gotchas.
 
-**Hard guard scope.** `coa_create`, `coa_run`, and `coa_plan` all block execution when V2 artifacts are detected (or when the V2 scan fails and cannot rule them out) unless the agent passes `v2Acknowledged: true`. Plan is in-scope because a plan built from V2 sources is alpha-contaminated by construction. `coa_deploy` has no project path and no preflight; the acknowledgement on `coa_plan` stands in.
-
-## The Rule
-
-**Default to V1. Never convert existing V1 nodes or node types to V2 unless the user explicitly asks for V2 AND has been told V2 is alpha.**
-
-V2 is a newer project shape that uses `.sql` files in `nodes/` and requires a matching V2 node type with Jinja templates in `nodeTypes/`. It is not a drop-in upgrade — converting in either direction changes file extensions, file contents, and the node-type contract. Agents that "upgrade" silently have caused silent lineage loss and multi-hour debugging sessions in the field.
-
-If the user says "build a basic pipeline," "add a stage," "load this CSV," or anything else that does not name V2, produce V1 output. Do not change `fileVersion` in `data.yml` or any node type `definition.yml`. Do not rewrite existing `.yml` nodes as `.sql` files.
+**Default authoring rule.** Match the shape of the existing project. If the project is V1, stay V1. If it's V2, stay V2. Do not convert in either direction unless the user explicitly asks ("convert to V2", "rewrite as .sql nodes", "use fileVersion: 2", etc.). "Make it modern" or "make it faster" is not explicit.
 
 ## Detecting the Current Project Shape
 
@@ -26,13 +18,27 @@ Match the shape that already exists. If everything is `.yml` with V1 node types,
 
 ## When the User Explicitly Asks For V2
 
-Treat it as an explicit ask only when the user literally says V2, `.sql` nodes, `fileVersion: 2`, SQL transformation nodes, or similar. "Make this faster" or "use modern tooling" is not explicit.
+Treat it as an explicit ask only when the user literally says V2, `.sql` nodes, `fileVersion: 2`, SQL transformation nodes, or similar.
 
-**Before writing any file, tell the user V2 is alpha** (see the banner above) and confirm they still want to proceed. Once confirmed, walk them through the full setup below. Skipping any step produces nodes that either fail to compile, fail in the Coalesce UI, or silently drop lineage.
+There is no longer an "alpha warning" requirement before starting V2 work — but you SHOULD still surface the two remaining rough edges (below) so the user knows what to look for when validating output. Once the user is aware, proceed.
 
 ### Step 1 — confirm the project is V2-capable
 
 `data.yml` must have `fileVersion: 3`. If it does not, stop and confirm with the user that they want this project migrated before touching it.
+
+If the project uses the simplified per-repo location mapping (`workspace.yml`, singular — CD-17008, shipped in 7.35), prefer it over `workspaces.yml` for local development. Schema:
+
+```yaml
+locations:
+  SRC:
+    database: <db>
+    schema: <schema>
+  TGT:
+    database: <db>
+    schema: <schema>
+```
+
+`workspaces.yml` (plural) still exists for multi-workspace cloud profiles; the two are independent.
 
 ### Step 2 — create a V2 node type
 
@@ -72,15 +78,15 @@ name: <DisplayName>
 type: NodeType
 ```
 
-**`create.sql.j2`** — DDL template (CREATE TABLE / CREATE VIEW). See `coalesce://coa/describe/node-types` for the full template-variable reference. The TPC-H Stage example in the Getting Started guide is a reasonable starting point.
+**`create.sql.j2`** — DDL template (CREATE TABLE / CREATE VIEW). See `coalesce://coa/describe/node-types` for the full template-variable reference. V2 templates must use CTAS (`CREATE TABLE ... AS SELECT`) because `col.dataType` is `UNKNOWN` for V2.
 
-**`run.sql.j2`** — DML template (INSERT / MERGE / view refresh). Same reference applies.
+**`run.sql.j2`** — DML template (INSERT / MERGE / view refresh). Same reference applies. Conditional template logic on config (`{% if config.truncateBefore %}...{% endif %}`) is now bidirectional with `.sql` annotations (CD-16972) — see Step 3.
 
 Ask the user which materialization/insertStrategy defaults they want before writing the files — the templates hard-code behaviour.
 
 ### Step 3 — write the `.sql` transformation node
 
-`.sql` files live in `nodes/` and follow the filename pattern `<LOCATION>-<NAME>.sql`. Required header annotations:
+`.sql` files live in `nodes/` and follow the filename pattern `<LOCATION>-<NAME>.sql`. The `<LOCATION>` prefix must be a name in `locations.yml`. The `<NAME>` becomes the node name. Required header annotations:
 
 ```sql
 @id("<uuid>")                       -- one per node, generate with randomUUID()
@@ -89,10 +95,9 @@ Ask the user which materialization/insertStrategy defaults they want before writ
 
 Then the SELECT. Hard rules:
 
-- **`ref()` uses single quotes only**: `{{ ref('SRC', 'CUSTOMER') }}`. Double-quoted `ref("SRC", "CUSTOMER")` parsed successfully in older COA but silently dropped the dependency — lineage shows a flat graph with no edges. Platform now accepts double quotes (commit 7b449dd800, CD-16981) but the convention stays single-quoted; do not switch.
-- **Required config fields need annotations**: the CLI does not enforce `isRequired: true` fields from the node type's `definition.yml`, but the UI does. Add `@insertStrategy('INSERT')` (and any other required fields) to every `.sql` file. See `coalesce://coa/describe/sql-format` for the full annotation set.
-- **No UNION ALL in plain SQL**: the V2 parser captures the first source block only — a second `SELECT ... UNION ALL ...` is silently dropped. Use `@insertStrategy('UNION ALL')` on the node (with the node type's `insertStrategy` options extended) instead of writing UNION ALL in the body.
-- **CTAS/parse errors produce `CREATE TABLE ()` with zero columns**: if `coa create --dry-run --verbose` prints a table with no columns, the SELECT has a parse error. Dry-run does not warn. Read the generated DDL before executing.
+- **`ref()` uses single quotes only**: `{{ ref('SRC', 'CUSTOMER') }}`. Double-quoted `ref("SRC", "CUSTOMER")` parsed successfully in older COA but silently dropped the dependency. Platform now accepts double quotes (CD-16981) but the convention stays single-quoted; do not switch. The MCP preflight still flags double-quoted refs as an error.
+- **Config via annotation (bidirectional sync, CD-16972)**: annotations like `@truncateBefore(false)` or `@hashColumns("COL", "SHA256")` flow into `config.<attribute>` in the template. Verified end-to-end on 7.35: `@truncateBefore(false)` on a node whose `run.sql.j2` reads `{% if config.truncateBefore %}TRUNCATE ...{% endif %}` correctly produces no TRUNCATE in the rendered SQL. The reverse direction (UI config changes write annotations back into the `.sql` file) is also supported. Annotations whose values equal the spec default are omitted to keep the SQL clean.
+- **`UNION ALL` works** (fixed in 7.35): a body containing `... UNION ALL SELECT ...` now renders both branches end-to-end. The legacy "use insertStrategy config instead" workaround is no longer required.
 
 ### Step 4 — verify before executing
 
@@ -103,23 +108,26 @@ coa validate                                              # structural checks
 coa create --include "{ <NODE_NAME> }" --dry-run --verbose
 ```
 
-Check that the table name is not blank and that column types are not `UNKNOWN`. `UNKNOWN` types almost always mean a `ref()` target was misspelled or used double quotes.
+Two rough edges to watch for explicitly:
 
-**Known false positive:** `coa validate`'s Column References scanner flags aliased columns on V2 SQL nodes as "missing source columns." Non-blocking for `coa create` / `coa run`, may block `coa plan` in some environments. Tell the user when you see these rather than trying to "fix" them by rewriting SQL.
+1. **`coa validate` column-reference false positive on V2 nodes.** When a V2 stage has aliased columns (e.g., `UPPER("COUNTRY_NAME") AS COUNTRY_NAME_UPPER`), the Column References scanner reports "missing source columns" for them. Non-blocking: `coa create --dry-run` renders the SQL correctly, and `coa_create` / `coa_run` execute fine. Tell the user "this is a known false positive on V2 — the columns resolve correctly at compile time" rather than rewriting the SELECT to make the scanner happy.
+
+2. **Parse errors in the SELECT produce zero-column DDL with no warning.** If `coa create --dry-run --verbose` prints `CREATE TABLE ... AS SELECT WHERE 1=0` (an empty SELECT clause, just a WHERE), the body has a parse error somewhere upstream. The dry-run reports "passed" anyway. Always read the rendered DDL — never trust the pass/fail counter alone for V2.
 
 ## Anti-Patterns
 
-- Proceeding with V2 without first telling the user it's alpha.
-- Changing `data.yml` `fileVersion` uninvited.
+- Converting an existing V1 project to V2 without being asked.
 - Creating a V2 node type "to match" a project that currently has no V2 nodes.
 - Rewriting a `.yml` node as `.sql` without being asked.
 - Authoring a `.sql` node without first checking that a V2 node type exists for it to reference.
 - Guessing UUIDs for `id` / `nodeType` annotations instead of generating them.
-- "Fixing" V2 validate false positives by rewriting SELECTs.
+- "Fixing" V2 validate false positives by rewriting SELECTs (see Step 4, item 1).
+- Trusting the dry-run pass/fail counter without scanning the rendered DDL (see Step 4, item 2).
 
 ## Authoritative References
 
 - `coalesce://coa/describe/sql-format` — the full annotation list and examples.
-- `coalesce://coa/describe/node-types` — node-type authoring, template variables, MERGE patterns.
+- `coalesce://coa/describe/node-types` — node-type authoring, template variables, CTAS pattern.
 - `coalesce://coa/describe/structure` — directory layout.
+- `coalesce://coa/describe/schema/workspace` — per-repo `workspace.yml` (singular) schema (CD-17008).
 - Coalesce Getting Started with the COA CLI (internal Notion) — the canonical walkthrough this policy mirrors.

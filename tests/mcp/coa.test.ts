@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
-import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -15,6 +15,12 @@ import {
   coaDeployHandler,
   coaRefreshHandler,
   coaBootstrapWorkspacesHandler,
+  coaSourcesListHandler,
+  coaSourcesAddHandler,
+  coaSourcesRemoveHandler,
+  SourcesListParams,
+  SourcesAddParams,
+  SourcesRemoveParams,
 } from "../../src/mcp/coa.js";
 import { CoaPreflightError } from "../../src/services/coa/preflight.js";
 import { resetCoaDescribeMemoryCache } from "../../src/services/coa/describe.js";
@@ -98,7 +104,7 @@ describe("coa_doctor handler", () => {
     expect(spy.calls).toHaveLength(0);
   });
 
-  it("attaches V2_ALPHA_DETECTED preflight warning when V2 artifacts are present", async () => {
+  it("attaches V2_DETECTED preflight warning when V2 artifacts are present", async () => {
     const v2Project = mkdtempSync(join(tmpdir(), "coa-mcp-v2-"));
     try {
       writeFileSync(join(v2Project, "data.yml"), "fileVersion: 3\n");
@@ -110,7 +116,7 @@ describe("coa_doctor handler", () => {
       const { run } = fakeRunCoa({ stdout: '{"ok":true}' });
       const result = await coaDoctorHandler({ projectPath: v2Project }, run);
       const codes = (result.preflightWarnings ?? []).map((w) => w.code);
-      expect(codes).toContain("V2_ALPHA_DETECTED");
+      expect(codes).toContain("V2_DETECTED");
     } finally {
       rmSync(v2Project, { recursive: true, force: true });
     }
@@ -160,6 +166,20 @@ describe("invalid projectPath — uniform preflight-error result across all coa_
       name: "coa_plan",
       handler: coaPlanHandler,
       extraParams: { environmentID: "env-1" },
+    },
+    {
+      name: "coa_list_warehouse_sources",
+      handler: coaSourcesListHandler,
+    },
+    {
+      name: "coa_add_warehouse_sources",
+      handler: coaSourcesAddHandler,
+      extraParams: { all: true, confirmed: true },
+    },
+    {
+      name: "coa_remove_warehouse_sources",
+      handler: coaSourcesRemoveHandler,
+      extraParams: { all: true, confirmed: true },
     },
   ];
 
@@ -272,6 +292,259 @@ describe("coa_dry_run_run handler", () => {
     await coaDryRunRunHandler({ projectPath: tmpProject }, run);
     expect(spy.calls[0].args).toContain("run");
     expect(spy.calls[0].args).toContain("--dry-run");
+  });
+});
+
+describe("coa_list_warehouse_sources handler", () => {
+  it("calls `sources list --json` with no scope flags by default (summary mode)", async () => {
+    const { spy, run } = fakeRunCoa({ stdout: '{"command":"sources list","data":{"locations":[]}}' });
+    await coaSourcesListHandler({ projectPath: tmpProject }, run);
+    expect(spy.calls[0].args).toEqual([
+      "--json",
+      "sources",
+      "list",
+      "--dir",
+      tmpProject,
+    ]);
+    expect(spy.calls[0].parseJson).toBe(true);
+  });
+
+  it("threads --location and --include through", async () => {
+    const { spy, run } = fakeRunCoa();
+    await coaSourcesListHandler(
+      { projectPath: tmpProject, location: "SRC", include: "ORDER*" },
+      run
+    );
+    const args = spy.calls[0].args;
+    expect(args).toEqual(
+      expect.arrayContaining(["--location", "SRC", "--include", "ORDER*"])
+    );
+    expect(args).not.toContain("--all");
+  });
+
+  it("adds --all (no value) when `all: true`", async () => {
+    const { spy, run } = fakeRunCoa();
+    await coaSourcesListHandler({ projectPath: tmpProject, all: true }, run);
+    expect(spy.calls[0].args).toContain("--all");
+  });
+
+  it("threads `profile` through as --profile", async () => {
+    const { spy, run } = fakeRunCoa();
+    await coaSourcesListHandler(
+      { projectPath: tmpProject, profile: "staging" },
+      run
+    );
+    const args = spy.calls[0].args;
+    expect(args).toEqual(expect.arrayContaining(["--profile", "staging"]));
+  });
+
+  it("falls back to COALESCE_PROFILE env when profile is unset", async () => {
+    vi.stubEnv("COALESCE_PROFILE", "env-fallback");
+    try {
+      const { spy, run } = fakeRunCoa();
+      await coaSourcesListHandler({ projectPath: tmpProject }, run);
+      const args = spy.calls[0].args;
+      expect(args).toEqual(expect.arrayContaining(["--profile", "env-fallback"]));
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
+describe("coa_add_warehouse_sources handler (destructive)", () => {
+  it("scaffolds with --location and passes --dry-run when requested", async () => {
+    const { spy, run } = fakeRunCoa();
+    await coaSourcesAddHandler(
+      {
+        projectPath: tmpProject,
+        location: "SRC_INGEST",
+        dryRun: true,
+        confirmed: true,
+      },
+      run
+    );
+    const args = spy.calls[0].args;
+    expect(args[0]).toBe("--json");
+    expect(args).toEqual(
+      expect.arrayContaining(["sources", "add", "--location", "SRC_INGEST", "--dry-run"])
+    );
+    expect(spy.calls[0].parseJson).toBe(true);
+  });
+
+  it("forwards --all, --include, and --overwrite", async () => {
+    const { spy, run } = fakeRunCoa();
+    await coaSourcesAddHandler(
+      {
+        projectPath: tmpProject,
+        all: true,
+        include: "FCT_*",
+        overwrite: true,
+        confirmed: true,
+      },
+      run
+    );
+    const args = spy.calls[0].args;
+    expect(args).toContain("--all");
+    expect(args).toContain("--include");
+    expect(args).toContain("FCT_*");
+    expect(args).toContain("--overwrite");
+  });
+
+  it("threads `profile` through as --profile", async () => {
+    const { spy, run } = fakeRunCoa();
+    await coaSourcesAddHandler(
+      {
+        projectPath: tmpProject,
+        all: true,
+        profile: "staging",
+        confirmed: true,
+      },
+      run
+    );
+    const args = spy.calls[0].args;
+    expect(args).toEqual(expect.arrayContaining(["--profile", "staging"]));
+  });
+});
+
+describe("coa_remove_warehouse_sources handler (destructive)", () => {
+  it("always passes --yes (MCP gates confirmation, non-TTY runs skip the CLI prompt anyway)", async () => {
+    const { spy, run } = fakeRunCoa();
+    await coaSourcesRemoveHandler(
+      { projectPath: tmpProject, all: true, confirmed: true },
+      run
+    );
+    const args = spy.calls[0].args;
+    expect(args).toContain("--yes");
+    expect(args).toContain("--all");
+  });
+
+  it("scopes by --location and --include", async () => {
+    const { spy, run } = fakeRunCoa();
+    await coaSourcesRemoveHandler(
+      {
+        projectPath: tmpProject,
+        location: "OLD_SRC",
+        include: "TMP_*",
+        confirmed: true,
+      },
+      run
+    );
+    const args = spy.calls[0].args;
+    expect(args).toEqual(
+      expect.arrayContaining(["--location", "OLD_SRC", "--include", "TMP_*", "--yes"])
+    );
+  });
+
+  it("does NOT thread --profile (CLI errors with unknown option in 7.35)", async () => {
+    vi.stubEnv("COALESCE_PROFILE", "should-not-be-passed");
+    try {
+      const { spy, run } = fakeRunCoa();
+      await coaSourcesRemoveHandler(
+        { projectPath: tmpProject, all: true, confirmed: true },
+        run
+      );
+      expect(spy.calls[0].args).not.toContain("--profile");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
+describe("sources param schemas — scope mutual exclusion (zod refine)", () => {
+  // Schema-level guard: the SDK runs zod parse before reaching the handler,
+  // so a regression in the .refine() conditions would silently bypass MCP
+  // intent. These tests pin the validation contract without spawning anything.
+  describe("SourcesListParams", () => {
+    it("accepts neither `location` nor `all` (summary mode)", () => {
+      const result = SourcesListParams.safeParse({ projectPath: "/p" });
+      expect(result.success).toBe(true);
+    });
+
+    it("accepts `location` alone", () => {
+      const result = SourcesListParams.safeParse({ projectPath: "/p", location: "SRC" });
+      expect(result.success).toBe(true);
+    });
+
+    it("accepts `all: true` alone", () => {
+      const result = SourcesListParams.safeParse({ projectPath: "/p", all: true });
+      expect(result.success).toBe(true);
+    });
+
+    it("rejects both `location` and `all`", () => {
+      const result = SourcesListParams.safeParse({
+        projectPath: "/p",
+        location: "SRC",
+        all: true,
+      });
+      expect(result.success).toBe(false);
+      if (!result.success) {
+        expect(result.error.issues[0]?.message).toMatch(/not both/);
+      }
+    });
+  });
+
+  describe("SourcesAddParams (exactly-one required)", () => {
+    it("accepts `location` alone", () => {
+      const result = SourcesAddParams.safeParse({ projectPath: "/p", location: "SRC" });
+      expect(result.success).toBe(true);
+    });
+
+    it("accepts `all: true` alone", () => {
+      const result = SourcesAddParams.safeParse({ projectPath: "/p", all: true });
+      expect(result.success).toBe(true);
+    });
+
+    it("rejects when neither is set", () => {
+      const result = SourcesAddParams.safeParse({ projectPath: "/p" });
+      expect(result.success).toBe(false);
+      if (!result.success) {
+        expect(result.error.issues[0]?.message).toMatch(/exactly one of `location` or `all`/);
+      }
+    });
+
+    it("rejects both `location` and `all`", () => {
+      const result = SourcesAddParams.safeParse({
+        projectPath: "/p",
+        location: "SRC",
+        all: true,
+      });
+      expect(result.success).toBe(false);
+      if (!result.success) {
+        expect(result.error.issues[0]?.message).toMatch(/exactly one of `location` or `all`/);
+      }
+    });
+  });
+
+  describe("SourcesRemoveParams (exactly-one required)", () => {
+    it("accepts `location` alone", () => {
+      const result = SourcesRemoveParams.safeParse({ projectPath: "/p", location: "SRC" });
+      expect(result.success).toBe(true);
+    });
+
+    it("accepts `all: true` alone", () => {
+      const result = SourcesRemoveParams.safeParse({ projectPath: "/p", all: true });
+      expect(result.success).toBe(true);
+    });
+
+    it("rejects when neither is set", () => {
+      const result = SourcesRemoveParams.safeParse({ projectPath: "/p" });
+      expect(result.success).toBe(false);
+      if (!result.success) {
+        expect(result.error.issues[0]?.message).toMatch(/exactly one of `location` or `all`/);
+      }
+    });
+
+    it("rejects both `location` and `all`", () => {
+      const result = SourcesRemoveParams.safeParse({
+        projectPath: "/p",
+        location: "SRC",
+        all: true,
+      });
+      expect(result.success).toBe(false);
+      if (!result.success) {
+        expect(result.error.issues[0]?.message).toMatch(/exactly one of `location` or `all`/);
+      }
+    });
   });
 });
 
@@ -397,87 +670,26 @@ describe("coa_create handler (destructive)", () => {
     rmSync(projectNoWs, { recursive: true, force: true });
   });
 
-  it("surfaces non-blocking preflight warnings alongside the result", async () => {
-    const projectWithWarn = mkdtempSync(join(tmpdir(), "coa-create-warn-"));
-    mkdirSync(join(projectWithWarn, "nodes"));
-    writeFileSync(join(projectWithWarn, "data.yml"), "fileVersion: 3\n");
-    writeFileSync(join(projectWithWarn, "workspaces.yml"), "[default]\n");
-    writeFileSync(
-      join(projectWithWarn, "nodes", "U.sql"),
-      `SELECT 1\nUNION ALL\nSELECT 2`
-    );
-    const { run } = fakeRunCoa();
-    // The .sql file also triggers V2_ALPHA_DETECTED (hard guard) — acknowledge
-    // to let execution proceed so we can assert UNION ALL still surfaces.
-    const result = await coaCreateHandler(
-      { projectPath: projectWithWarn, confirmed: true, v2Acknowledged: true },
-      run
-    );
-    expect(result.preflightWarnings?.map((w) => w.code)).toContain(
-      "SQL_LITERAL_UNION_ALL"
-    );
-    rmSync(projectWithWarn, { recursive: true, force: true });
-  });
-
-  it("blocks execution when V2 artifacts present and v2Acknowledged is not set", async () => {
-    const v2Project = mkdtempSync(join(tmpdir(), "coa-create-v2-guard-"));
-    mkdirSync(join(v2Project, "nodes"));
-    writeFileSync(join(v2Project, "data.yml"), "fileVersion: 3\n");
-    writeFileSync(join(v2Project, "workspaces.yml"), "[default]\n");
-    writeFileSync(join(v2Project, "nodes", "STG.sql"), "SELECT 1");
-    const { spy, run } = fakeRunCoa();
-    await expect(
-      coaCreateHandler({ projectPath: v2Project, confirmed: true }, run)
-    ).rejects.toThrow(/V2_ALPHA_NOT_ACKNOWLEDGED/);
-    expect(spy.calls).toHaveLength(0);
-    rmSync(v2Project, { recursive: true, force: true });
-  });
-
-  it("proceeds when V2 artifacts present and v2Acknowledged: true is set", async () => {
-    const v2Project = mkdtempSync(join(tmpdir(), "coa-create-v2-ack-"));
+  // V2 hard guard was removed in v0.10 (COA 7.35). The handler now proceeds
+  // through V2_DETECTED — the warning attaches to the result but execution
+  // is no longer blocked. See coalesce://context/sql-node-v2-policy.
+  it("proceeds and attaches V2_DETECTED warning when V2 artifacts are present", async () => {
+    const v2Project = mkdtempSync(join(tmpdir(), "coa-create-v2-detected-"));
     mkdirSync(join(v2Project, "nodes"));
     writeFileSync(join(v2Project, "data.yml"), "fileVersion: 3\n");
     writeFileSync(join(v2Project, "workspaces.yml"), "[default]\n");
     writeFileSync(join(v2Project, "nodes", "STG.sql"), "SELECT 1");
     const { spy, run } = fakeRunCoa();
     const result = await coaCreateHandler(
-      { projectPath: v2Project, confirmed: true, v2Acknowledged: true },
+      { projectPath: v2Project, confirmed: true },
       run
     );
     expect(spy.calls).toHaveLength(1);
     expect(result.preflightWarnings?.map((w) => w.code)).toContain(
-      "V2_ALPHA_DETECTED"
+      "V2_DETECTED"
     );
     rmSync(v2Project, { recursive: true, force: true });
   });
-
-  // V2_SCAN_FAILED must also trigger the hard guard — a partial scan that
-  // comes back empty because `readdir` refused is indistinguishable from a
-  // clean V1 project. Gated to POSIX non-root where chmod 0 denies readdir.
-  const canTestFsPermissionDenial =
-    process.platform !== "win32" && process.getuid?.() !== 0;
-  it.skipIf(!canTestFsPermissionDenial)(
-    "blocks execution on V2_SCAN_FAILED when v2Acknowledged is not set",
-    async () => {
-      const scanProject = mkdtempSync(join(tmpdir(), "coa-create-v2-scan-"));
-      mkdirSync(join(scanProject, "nodes"));
-      writeFileSync(join(scanProject, "data.yml"), "fileVersion: 3\n");
-      writeFileSync(join(scanProject, "workspaces.yml"), "[default]\n");
-      const locked = join(scanProject, "nodes", "locked");
-      mkdirSync(locked);
-      chmodSync(locked, 0o000);
-      const { spy, run } = fakeRunCoa();
-      try {
-        await expect(
-          coaCreateHandler({ projectPath: scanProject, confirmed: true }, run)
-        ).rejects.toThrow(/V2_ALPHA_NOT_ACKNOWLEDGED/);
-        expect(spy.calls).toHaveLength(0);
-      } finally {
-        chmodSync(locked, 0o700);
-        rmSync(scanProject, { recursive: true, force: true });
-      }
-    }
-  );
 });
 
 describe("coa_run handler (destructive)", () => {
@@ -503,34 +715,20 @@ describe("coa_run handler (destructive)", () => {
     expect(spy.calls).toHaveLength(0);
   });
 
-  it("blocks execution when V2 artifacts present and v2Acknowledged is not set", async () => {
-    const v2Project = mkdtempSync(join(tmpdir(), "coa-run-v2-guard-"));
-    mkdirSync(join(v2Project, "nodes"));
-    writeFileSync(join(v2Project, "data.yml"), "fileVersion: 3\n");
-    writeFileSync(join(v2Project, "workspaces.yml"), "[default]\n");
-    writeFileSync(join(v2Project, "nodes", "STG.sql"), "SELECT 1");
-    const { spy, run } = fakeRunCoa();
-    await expect(
-      coaRunHandler({ projectPath: v2Project, confirmed: true }, run)
-    ).rejects.toThrow(/V2_ALPHA_NOT_ACKNOWLEDGED/);
-    expect(spy.calls).toHaveLength(0);
-    rmSync(v2Project, { recursive: true, force: true });
-  });
-
-  it("proceeds when V2 artifacts present and v2Acknowledged: true is set", async () => {
-    const v2Project = mkdtempSync(join(tmpdir(), "coa-run-v2-ack-"));
+  it("proceeds and attaches V2_DETECTED warning when V2 artifacts are present", async () => {
+    const v2Project = mkdtempSync(join(tmpdir(), "coa-run-v2-detected-"));
     mkdirSync(join(v2Project, "nodes"));
     writeFileSync(join(v2Project, "data.yml"), "fileVersion: 3\n");
     writeFileSync(join(v2Project, "workspaces.yml"), "[default]\n");
     writeFileSync(join(v2Project, "nodes", "STG.sql"), "SELECT 1");
     const { spy, run } = fakeRunCoa();
     const result = await coaRunHandler(
-      { projectPath: v2Project, confirmed: true, v2Acknowledged: true },
+      { projectPath: v2Project, confirmed: true },
       run
     );
     expect(spy.calls).toHaveLength(1);
     expect(result.preflightWarnings?.map((w) => w.code)).toContain(
-      "V2_ALPHA_DETECTED"
+      "V2_DETECTED"
     );
     rmSync(v2Project, { recursive: true, force: true });
   });
@@ -567,19 +765,20 @@ describe("coa_plan handler", () => {
     );
   });
 
-  it("blocks plan when V2 artifacts present and v2Acknowledged is not set", async () => {
-    const v2Project = mkdtempSync(join(tmpdir(), "coa-plan-v2-guard-"));
+  it("proceeds and attaches V2_DETECTED warning when V2 artifacts are present", async () => {
+    const v2Project = mkdtempSync(join(tmpdir(), "coa-plan-v2-detected-"));
     mkdirSync(join(v2Project, "nodes"));
     writeFileSync(join(v2Project, "data.yml"), "fileVersion: 3\n");
     writeFileSync(join(v2Project, "nodes", "STG.sql"), "SELECT 1");
     const { spy, run } = fakeRunCoa();
-    await expect(
-      coaPlanHandler(
-        { projectPath: v2Project, environmentID: "env-1" },
-        run
-      )
-    ).rejects.toThrow(/V2_ALPHA_NOT_ACKNOWLEDGED/);
-    expect(spy.calls).toHaveLength(0);
+    const result = await coaPlanHandler(
+      { projectPath: v2Project, environmentID: "env-1" },
+      run
+    );
+    expect(spy.calls).toHaveLength(1);
+    expect(result.preflightWarnings?.map((w) => w.code)).toContain(
+      "V2_DETECTED"
+    );
     rmSync(v2Project, { recursive: true, force: true });
   });
 
