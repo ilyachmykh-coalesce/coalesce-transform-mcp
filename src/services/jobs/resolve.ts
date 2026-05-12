@@ -2,6 +2,7 @@ import type { CoalesceClient } from "../../client.js";
 import { isPlainObject } from "../../utils.js";
 import {
   getWorkspaceJob,
+  listEnvironmentJobs,
   listWorkspaceJobs,
 } from "../../coalesce/api/jobs.js";
 import {
@@ -165,6 +166,47 @@ export async function listJobNodes(
     unattached,
     unresolved: resolved.unresolved,
   };
+}
+
+/**
+ * Fuzzy-match (case-insensitive substring) environment jobs by name.
+ * Returns all matches; callers decide ambiguity policy.
+ */
+export async function resolveEnvironmentJobsByName(
+  client: CoalesceClient,
+  environmentID: string,
+  jobName: string
+): Promise<JobRef[]> {
+  const needle = jobName.trim().toLowerCase();
+  if (!needle) {
+    throw new Error("jobName must not be empty");
+  }
+  const response = await listEnvironmentJobs(client, { environmentID });
+  const data =
+    isPlainObject(response) && Array.isArray(response.data) ? response.data : [];
+  const matches: JobRef[] = [];
+  for (const entry of data) {
+    if (!isPlainObject(entry)) continue;
+    const id =
+      typeof entry.id === "string"
+        ? entry.id
+        : typeof entry.id === "number" && Number.isFinite(entry.id)
+          ? String(entry.id)
+          : null;
+    const n = typeof entry.name === "string" ? entry.name : null;
+    if (!id || !n) continue;
+    if (n.toLowerCase().includes(needle)) {
+      matches.push({
+        id,
+        name: n,
+        includeSelector:
+          typeof entry.includeSelector === "string" ? entry.includeSelector : "",
+        excludeSelector:
+          typeof entry.excludeSelector === "string" ? entry.excludeSelector : "",
+      });
+    }
+  }
+  return matches;
 }
 
 async function resolveJobIdByName(

@@ -92,6 +92,8 @@ Discovery (start here for any task):
   get_workspace_node, get_environment_node — full node detail by ID
   analyze_workspace_patterns — compact workspace profile for large workspaces
   list_environment_jobs — resolve job IDs for runs
+  find_jobs_by_name — fuzzy-match environment jobs by name and return each match with its recent runs
+  get_job_run_details_by_name — fuzzy-match one environment job by name and return its latest run details + results
   list_job_nodes — resolve a job's include/exclude selectors into concrete workspace nodes, grouped by subgraph
 
 Pipeline building (always plan first):

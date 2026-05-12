@@ -11,6 +11,10 @@ import {
 } from "../coalesce/api/jobs.js";
 import { listJobNodes } from "../services/jobs/resolve.js";
 import {
+  findEnvironmentJobsByName,
+  getEnvironmentJobRunDetailsByName,
+} from "../services/jobs/find-by-name.js";
+import {
   PaginationParams,
   READ_ONLY_ANNOTATIONS,
   WRITE_ANNOTATIONS,
@@ -49,6 +53,41 @@ export function defineJobTools(
       }),
     annotations: READ_ONLY_ANNOTATIONS,
   }, async (client, params) => listJobNodes(client, params)),
+
+  defineSimpleTool(client, "find_jobs_by_name", {
+    title: "Find Environment Jobs by Name",
+    description:
+      "Fuzzy-match jobs in an environment by name (case-insensitive substring), and return each match with its most recent runs. Use this when the user references a job by name and you need the job's ID or recent execution history.\n\nScans the last 50 runs in the environment and groups them by matched job. Runs that fall outside that window are not returned — for older history call list_runs with explicit pagination.\n\nArgs:\n  - environmentID (string, required): The environment ID\n  - jobName (string, required): Substring to match (case-insensitive)\n  - runLimitPerJob (integer, optional): Max recent runs per matched job (default 5)\n\nReturns:\n  {\n    matches: [{ job: {id, name, includeSelector, excludeSelector}, recentRuns: [{runID, runCounter, runStatus, runType, runStartTime, runEndTime}] }],\n    summary: { jobsMatched, totalRunsReturned, runScanLimit }\n  }",
+    inputSchema: z.object({
+      environmentID: z.string().min(1, "environmentID must not be empty").describe("The environment ID"),
+      jobName: z.string().trim().min(1, "jobName must not be empty or whitespace").describe("Substring to match against job names (case-insensitive)"),
+      runLimitPerJob: z
+        .number()
+        .int()
+        .positive()
+        .max(50)
+        .optional()
+        .describe("Max recent runs per matched job (default 5, max 50)"),
+    }),
+    annotations: READ_ONLY_ANNOTATIONS,
+    sanitize: true,
+  }, findEnvironmentJobsByName),
+
+  defineSimpleTool(client, "get_job_run_details_by_name", {
+    title: "Get Latest Run Details by Job Name",
+    description:
+      "Fuzzy-match a single environment job by name and return the full details of its most recent run (and optionally run results). Errors if the name matches zero or multiple jobs — use find_jobs_by_name first to disambiguate.\n\nLooks at the last 50 runs in the environment to find the job's latest run. Older runs are not considered.\n\nArgs:\n  - environmentID (string, required): The environment ID\n  - jobName (string, required): Substring to match (case-insensitive). Must match exactly one job.\n  - includeResults (boolean, optional): Include per-node run results (default true)\n\nReturns:\n  { job, run, results? }",
+    inputSchema: z.object({
+      environmentID: z.string().min(1, "environmentID must not be empty").describe("The environment ID"),
+      jobName: z.string().trim().min(1, "jobName must not be empty or whitespace").describe("Substring to match against job names (case-insensitive). Must match exactly one job."),
+      includeResults: z
+        .boolean()
+        .optional()
+        .describe("Include per-node run results (default true)"),
+    }),
+    annotations: READ_ONLY_ANNOTATIONS,
+    sanitize: true,
+  }, getEnvironmentJobRunDetailsByName),
 
   defineSimpleTool(client, "list_environment_jobs", {
     title: "List Environment Jobs",

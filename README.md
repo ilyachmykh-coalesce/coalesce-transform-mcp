@@ -370,6 +370,8 @@ Set `COALESCE_MCP_SKILLS_DIR` to make skills editable on disk. Each skill resolv
 **Jobs, subgraphs, runs**
 
 - **`list_environment_jobs`** - List all jobs for an environment
+- **`find_jobs_by_name`** - Fuzzy-match environment jobs by name and return each match with its recent runs
+- **`get_job_run_details_by_name`** - Fuzzy-match one environment job by name and return its latest run details + results
 - **`get_environment_job`** - Get details of a specific job
 - **`list_job_nodes`** - Resolve a workspace job's selectors into concrete nodes, grouped by subgraph
 - **`get_workspace_subgraph`** - Get details of a specific subgraph by UUID (the public API has no subgraph list endpoint — look up UUIDs via the repo's `subgraphs/` folder or the local cache populated on create)

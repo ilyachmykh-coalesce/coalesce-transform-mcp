@@ -22,6 +22,7 @@ Prefer list/get discovery tools over guessing IDs from URLs or names.
 
 - Jobs are listed by environment but created/updated/deleted by workspace.
 - Use `list_environment_jobs({ environmentID })` to discover job IDs.
+- If the user gives a job name (full or partial), use `find_jobs_by_name({ environmentID, jobName })` for a fuzzy lookup that also returns recent runs. Use `get_job_run_details_by_name` to skip straight to the latest run details when the name is unique.
 
 If the user gives a job name, resolve it to a job ID before calling `start_run`.
 
