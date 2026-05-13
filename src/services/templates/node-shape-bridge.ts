@@ -70,6 +70,37 @@ export interface FieldMapping {
 interface ConversionContext {
   /** The id of the node currently being converted (used to fill `stepCounter`). */
   parentNodeId?: string;
+  /**
+   * Mirrors top-level cloud `name` so the disk-side `operation.name` rule can
+   * synthesize without redeclaring the cloud → disk copy. Disk YAML requires
+   * `operation.name` to equal top-level `name`; cloud carries it once.
+   */
+  cloudNodeName?: string;
+  /**
+   * Cloud `nodeType` ("<package>:::<TypeName>") used by the discriminator
+   * rule that emits `operation.type: sourceInput | sql`. The disk schema's
+   * operation block is a tagged union; coa validate rejects the YAML
+   * without it.
+   */
+  cloudNodeType?: string;
+}
+
+/**
+ * Pick `operation.type` for the disk-side YAML based on the cloud node's
+ * `nodeType`. Coalesce node types are namespaced as `<package>:::<TypeName>`
+ * (e.g. `base-nodes:::Source`, `base-nodes:::Stage`, `custom:::Dimension`).
+ * The disk schema's operation block is a discriminated union with two
+ * concrete variants today:
+ *   - `sourceInput` — the node ingests warehouse data (no transform SQL)
+ *   - `sql`         — everything that runs DDL/DML (Stage, Dim, Fact, View, …)
+ * We pick on the type-name suffix; if Coalesce ever introduces a third
+ * operation kind the rule will need to grow with the schema.
+ */
+function deriveOperationType(nodeType: string | undefined): "sourceInput" | "sql" {
+  if (typeof nodeType === "string" && /:::Source$/i.test(nodeType)) {
+    return "sourceInput";
+  }
+  return "sql";
 }
 
 // ── Top-level mapping: cloud body ↔ disk node YAML ─────────────────────────────
@@ -128,6 +159,10 @@ const METADATA_FIELD_MAP: FieldMapping[] = [
 
 const NODE_FIELD_MAP: FieldMapping[] = [
   { disk: ["fileVersion"], diskConstant: 1 },
+  // V1 YAML schema discriminator. `coa validate` rejects nodes/*.yml that
+  // omit `type: Node` at the top level ("Invalid literal value, expected
+  // \"Node\""). Disk-only — cloud derives node identity from `nodeType`.
+  { disk: ["type"], diskConstant: "Node" },
   { cloud: ["id"], disk: ["id"] },
   { cloud: ["name"], disk: ["name"] },
   // Everything below moves under `operation:` on the disk side.
@@ -152,6 +187,21 @@ const NODE_FIELD_MAP: FieldMapping[] = [
   },
   // Disk-only default that disk YAML expects but cloud doesn't carry.
   { disk: ["operation", "deployEnabled"], diskDefault: true },
+  // Three more disk-only required fields under `operation`. coa validate's
+  // schema check rejects YAML without them ("operation.type: Invalid
+  // discriminator value", "Required: version", "Required: name").
+  //   - operation.version: 1                  — schema version (constant today)
+  //   - operation.name: <top-level name>      — required mirror of top-level `name`
+  //   - operation.type: sourceInput | sql     — discriminator (see deriveOperationType)
+  { disk: ["operation", "version"], diskConstant: 1 },
+  {
+    disk: ["operation", "name"],
+    diskFromContext: (ctx) => ctx.cloudNodeName,
+  },
+  {
+    disk: ["operation", "type"],
+    diskFromContext: (ctx) => deriveOperationType(ctx.cloudNodeType),
+  },
   // Cloud-only fields the disk doesn't need.
   { cloud: ["createdAt"] },
   { cloud: ["updatedAt"] },
@@ -279,6 +329,8 @@ function transform(
 export function cloudNodeToDisk(cloudNode: Record<string, unknown>): Record<string, unknown> {
   const ctx: ConversionContext = {
     parentNodeId: typeof cloudNode.id === "string" ? cloudNode.id : undefined,
+    cloudNodeName: typeof cloudNode.name === "string" ? cloudNode.name : undefined,
+    cloudNodeType: typeof cloudNode.nodeType === "string" ? cloudNode.nodeType : undefined,
   };
   const top = transform(cloudNode, NODE_FIELD_MAP, "cloudToDisk", ctx);
 
