@@ -177,6 +177,48 @@ describe("cloudNodeToDisk", () => {
     }
   });
 
+  it("emits the four V1 schema discriminator fields coa validate requires", () => {
+    // These four were missing before — coa validate rejected the YAML with
+    // "Invalid literal value, expected \"Node\"" and "operation.type:
+    // Invalid discriminator value". Every disk-shape node needs them.
+    const disk = cloudNodeToDisk(buildCloudNode());
+    const operation = disk.operation as Record<string, unknown>;
+
+    expect(disk.type).toBe("Node");
+    expect(operation.version).toBe(1);
+    expect(operation.name).toBe("STG_CUSTOMER");
+    // Stage-typed cloud node → sql discriminator on disk.
+    expect(operation.type).toBe("sql");
+  });
+
+  it("emits operation.type=\"sourceInput\" for Source-typed nodes", () => {
+    const disk = cloudNodeToDisk(
+      buildCloudNode({ nodeType: "base-nodes:::Source" }),
+    );
+    const operation = disk.operation as Record<string, unknown>;
+    expect(operation.type).toBe("sourceInput");
+  });
+
+  it("emits operation.type=\"sourceInput\" for custom-package Source variants", () => {
+    // Custom packages namespace types the same way as base-nodes; the
+    // discriminator should fire on any "::Source" suffix.
+    const disk = cloudNodeToDisk(
+      buildCloudNode({ nodeType: "client-pack:::Source" }),
+    );
+    const operation = disk.operation as Record<string, unknown>;
+    expect(operation.type).toBe("sourceInput");
+  });
+
+  it("defaults operation.type to \"sql\" when nodeType is missing", () => {
+    // Defensive: bad input shouldn't produce broken YAML — `sql` is the
+    // common case and matches what every transform variant emits.
+    const cloud = buildCloudNode();
+    delete cloud.nodeType;
+    const disk = cloudNodeToDisk(cloud);
+    const operation = disk.operation as Record<string, unknown>;
+    expect(operation.type).toBe("sql");
+  });
+
   it("falls back to undefined parentNodeId when the cloud node has no string id", () => {
     const cloud = buildCloudNode({ id: undefined });
     const disk = cloudNodeToDisk(cloud);
