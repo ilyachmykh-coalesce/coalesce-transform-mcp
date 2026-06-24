@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach, vi, beforeEach } from "vitest";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -9,7 +10,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { buildJsonToolResponse } from "../../src/coalesce/tool-response.js";
+import { buildJsonToolResponse, setClientInlineMode } from "../../src/coalesce/tool-response.js";
 import { CACHE_DIR_NAME } from "../../src/cache-dir.js";
 
 function createTempDir(): string {
@@ -34,6 +35,7 @@ describe("buildJsonToolResponse auto-cache behaviour", () => {
   const tempDirs: string[] = [];
   const originalEnv = process.env.COALESCE_MCP_AUTO_CACHE_MAX_BYTES;
   const originalCacheDir = process.env.COALESCE_CACHE_DIR;
+  const originalInline = process.env.COALESCE_MCP_INLINE_RESPONSES;
 
   function makeTempDir(): string {
     const dir = createTempDir();
@@ -44,6 +46,12 @@ describe("buildJsonToolResponse auto-cache behaviour", () => {
   afterEach(() => {
     process.env.COALESCE_MCP_AUTO_CACHE_MAX_BYTES = originalEnv;
     process.env.COALESCE_CACHE_DIR = originalCacheDir;
+    if (originalInline === undefined) {
+      delete process.env.COALESCE_MCP_INLINE_RESPONSES;
+    } else {
+      process.env.COALESCE_MCP_INLINE_RESPONSES = originalInline;
+    }
+    setClientInlineMode(undefined);
     for (const dir of tempDirs.splice(0, tempDirs.length)) {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -375,6 +383,101 @@ describe("buildJsonToolResponse auto-cache behaviour", () => {
     const baseDir = makeTempDir();
 
     const result = buildJsonToolResponse("test_tool", { small: true }, {
+      baseDir,
+    });
+
+    expect(result.structuredContent).not.toHaveProperty("autoCached");
+  });
+
+  // ─── Inline mode for resource-link-blind clients (e.g. Cortex) ───────────
+
+  it("returns the full payload inline when COALESCE_MCP_INLINE_RESPONSES is set, even above threshold", () => {
+    process.env.COALESCE_MCP_INLINE_RESPONSES = "true";
+    const baseDir = makeTempDir();
+
+    const result = buildJsonToolResponse("test_tool", largePayload(200), {
+      maxInlineBytes: 50,
+      baseDir,
+    });
+
+    // No auto-cache metadata — the full data is inline
+    expect(result.structuredContent).not.toHaveProperty("autoCached");
+    const parsed = JSON.parse((result.content[0] as { type: "text"; text: string }).text);
+    expect(parsed).toHaveProperty("data");
+    // Nothing should have been written to disk
+    const cacheRoot = join(baseDir, CACHE_DIR_NAME);
+    expect(existsSync(cacheRoot)).toBe(false);
+  });
+
+  it("suppresses resource_link content blocks in inline mode", () => {
+    process.env.COALESCE_MCP_INLINE_RESPONSES = "1";
+    const baseDir = makeTempDir();
+    const cacheDir = join(baseDir, CACHE_DIR_NAME, "data");
+    mkdirSync(cacheDir, { recursive: true });
+    const cachedFile = join(cacheDir, "output.json");
+    writeFileSync(cachedFile, '{"data": true}\n');
+
+    const result = buildJsonToolResponse("test_tool", {
+      outputPath: cachedFile,
+    }, {
+      maxInlineBytes: 1024 * 1024,
+      baseDir,
+    });
+
+    // No resource_link content blocks for a client that can't read them
+    expect(result.content.filter((c) => c.type === "resource_link")).toHaveLength(0);
+    // The cache URI is still present as a string field in the body
+    expect((result.structuredContent as any).outputUri).toMatch(/^coalesce:\/\/cache\//);
+  });
+
+  it("ignores COALESCE_MCP_INLINE_RESPONSES when unset/falsey (default auto-cache path)", () => {
+    process.env.COALESCE_MCP_INLINE_RESPONSES = "false";
+    const baseDir = makeTempDir();
+
+    const result = buildJsonToolResponse("test_tool", largePayload(200), {
+      maxInlineBytes: 50,
+      baseDir,
+    });
+
+    expect(result.structuredContent).toHaveProperty("autoCached", true);
+  });
+
+  it("inlines when the per-client override is set (resource-less client detected)", () => {
+    delete process.env.COALESCE_MCP_INLINE_RESPONSES;
+    setClientInlineMode(true);
+    const baseDir = makeTempDir();
+
+    const result = buildJsonToolResponse("test_tool", largePayload(200), {
+      maxInlineBytes: 50,
+      baseDir,
+    });
+
+    expect(result.structuredContent).not.toHaveProperty("autoCached");
+    expect(result.content.filter((c) => c.type === "resource_link")).toHaveLength(0);
+    expect(existsSync(join(baseDir, CACHE_DIR_NAME))).toBe(false);
+  });
+
+  it("lets COALESCE_MCP_INLINE_RESPONSES=false override (disable) per-client auto-detection", () => {
+    process.env.COALESCE_MCP_INLINE_RESPONSES = "false";
+    setClientInlineMode(true); // client detected as resource-less...
+    const baseDir = makeTempDir();
+
+    const result = buildJsonToolResponse("test_tool", largePayload(200), {
+      maxInlineBytes: 50,
+      baseDir,
+    });
+
+    // ...but the explicit env override wins and restores caching.
+    expect(result.structuredContent).toHaveProperty("autoCached", true);
+  });
+
+  it("lets COALESCE_MCP_INLINE_RESPONSES=true force inline even when no client override is set", () => {
+    process.env.COALESCE_MCP_INLINE_RESPONSES = "true";
+    setClientInlineMode(undefined);
+    const baseDir = makeTempDir();
+
+    const result = buildJsonToolResponse("test_tool", largePayload(200), {
+      maxInlineBytes: 50,
       baseDir,
     });
 

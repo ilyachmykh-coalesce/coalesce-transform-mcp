@@ -63,6 +63,16 @@ export const ENV_METADATA = [
     isSecret: false,
   },
   {
+    name: "COALESCE_MCP_INLINE_RESPONSES",
+    group: "core",
+    description:
+      "Forces large responses inline as text instead of auto-caching them to disk and returning a `resource_link` (and suppresses per-field cache resource links). The server already auto-enables this for clients known not to support MCP resources (e.g. Snowflake Cortex), which otherwise render the link as unreadable \"binary data\" and retry in a loop. Set `true` to force it on for an unrecognised client, or `false` to disable auto-detection. Leave unset for Claude/Cursor to keep large payloads out of context.",
+    defaultValue: "false (auto-enabled for resource-less clients)",
+    requiredForServer: false,
+    requiredForRunTools: false,
+    isSecret: false,
+  },
+  {
     name: "COALESCE_MCP_LINEAGE_TTL_MS",
     group: "core",
     description: "In-memory lineage cache TTL in milliseconds.",

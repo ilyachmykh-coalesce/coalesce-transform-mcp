@@ -100,6 +100,65 @@ function getAutoCacheMaxBytes(): number {
   return parsed;
 }
 
+/**
+ * Runtime inline-mode override, set once at client `initialize` based on the
+ * connected client's `clientInfo` (see `setClientInlineMode` / client-compat).
+ * `undefined` means "not detected" and falls through to the default.
+ */
+let clientInlineOverride: boolean | undefined = undefined;
+
+/**
+ * Set the per-client inline-mode decision. Called from the server's
+ * `oninitialized` hook after the client identifies itself. Pass `undefined` to
+ * clear (used by tests).
+ */
+export function setClientInlineMode(value: boolean | undefined): void {
+  clientInlineOverride = value;
+}
+
+/**
+ * Parse `COALESCE_MCP_INLINE_RESPONSES` into an explicit tri-state:
+ * `true`/`false` when set to a recognised value, `undefined` when unset or
+ * unrecognised (so it doesn't accidentally override auto-detection).
+ */
+function getEnvInlineMode(): boolean | undefined {
+  const raw = process.env.COALESCE_MCP_INLINE_RESPONSES;
+  if (raw === undefined) return undefined;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "1" || normalized === "true" || normalized === "yes" || normalized === "on") {
+    return true;
+  }
+  if (normalized === "0" || normalized === "false" || normalized === "no" || normalized === "off") {
+    return false;
+  }
+  return undefined;
+}
+
+/**
+ * When true, large responses are returned inline as text instead of being
+ * auto-cached to disk and surfaced as a `resource_link`, and per-field cache
+ * `resource_link` content blocks are suppressed.
+ *
+ * Background: the default auto-cache path returns a `type: "resource_link"`
+ * that the client is expected to follow with a `resources/read` call. Clients
+ * that do not implement resource reading (e.g. Snowflake Cortex) render the
+ * link as opaque "binary data" — the model never sees the payload, assumes a
+ * different approach is needed, and retries in a loop, re-fetching large node
+ * sets and burning tokens. Inlining keeps the full response in the text
+ * channel those clients can actually read.
+ *
+ * Precedence:
+ *   1. `COALESCE_MCP_INLINE_RESPONSES` (explicit on/off) — operator override,
+ *      wins in both directions so it can also DISABLE auto-detection.
+ *   2. Per-client detection set at initialize (`setClientInlineMode`) — turns
+ *      on automatically for known resource-less clients.
+ *   3. Default: off (resource-link behaviour) for clients that DO follow links
+ *      (Claude, Cursor), keeping large payloads out of the context window.
+ */
+function shouldInlineResponses(): boolean {
+  return getEnvInlineMode() ?? clientInlineOverride ?? false;
+}
+
 /** Maximum auto-cache files to keep regardless of timestamp — prevents unbounded growth if
  *  timestamp-based cleanup keeps failing (e.g. persistent permission errors). */
 const AUTO_CACHE_MAX_FILES = 200;
@@ -313,6 +372,15 @@ export function buildJsonToolResponse(
   const text = JSON.stringify(externalizedResult, null, 2);
   const maxInlineBytes = options.maxInlineBytes ?? getAutoCacheMaxBytes();
   const sizeBytes = Buffer.byteLength(text, "utf8");
+
+  // Inline mode (for clients that don't follow MCP resource links): always
+  // return the full payload as text and drop the resource_link content blocks,
+  // regardless of size. The cache URIs remain present as string fields in the
+  // body, so no reference is lost — they just aren't surfaced as links the
+  // client can't read.
+  if (shouldInlineResponses()) {
+    return buildInlineJsonResponse(externalizedResult, []);
+  }
 
   if (sizeBytes <= maxInlineBytes) {
     return buildInlineJsonResponse(

@@ -66,6 +66,13 @@
           "name": "COALESCE_MCP_AUTO_CACHE_MAX_BYTES"
         },
         {
+          "description": "Forces large responses inline as text instead of auto-caching them to disk and returning a `resource_link` (and suppresses per-field cache resource links). The server already auto-enables this for clients known not to support MCP resources (e.g. Snowflake Cortex), which otherwise render the link as unreadable \"binary data\" and retry in a loop. Set `true` to force it on for an unrecognised client, or `false` to disable auto-detection. Leave unset for Claude/Cursor to keep large payloads out of context. Defaults to false (auto-enabled for resource-less clients).",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false,
+          "name": "COALESCE_MCP_INLINE_RESPONSES"
+        },
+        {
           "description": "In-memory lineage cache TTL in milliseconds. Defaults to 1800000.",
           "isRequired": false,
           "format": "string",

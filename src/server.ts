@@ -27,6 +27,8 @@ import { defineGetEnvironmentOverview } from "./workflows/get-environment-overvi
 import { defineGetEnvironmentHealth } from "./workflows/get-environment-health.js";
 import { registerResources } from "./resources/index.js";
 import { registerPrompts } from "./prompts/index.js";
+import { isResourceLessClient } from "./client-compat.js";
+import { setClientInlineMode } from "./coalesce/tool-response.js";
 import {
   registerTaskTools,
   InMemoryTaskStore,
@@ -258,5 +260,28 @@ export function createCoalesceMcpServer(client: CoalesceClient): McpServer {
   );
 
   registerServerSurface(server, client);
+
+  // Detect resource-less clients (e.g. Snowflake Cortex) at initialize and
+  // switch to inline responses for them, so large auto-cached payloads come
+  // back as readable text instead of a `resource_link` they cannot follow.
+  // Chains any existing handler so SDK/task behaviour is preserved. The
+  // COALESCE_MCP_INLINE_RESPONSES env var overrides this in either direction.
+  const priorOnInitialized = server.server.oninitialized;
+  server.server.oninitialized = () => {
+    priorOnInitialized?.();
+    try {
+      const clientName = server.server.getClientVersion()?.name;
+      if (isResourceLessClient(clientName)) {
+        setClientInlineMode(true);
+        process.stderr.write(
+          `[coalesce-transform-mcp] Detected resource-less client "${clientName}" — ` +
+            `inlining responses (resource links disabled). Override with COALESCE_MCP_INLINE_RESPONSES.\n`
+        );
+      }
+    } catch {
+      // Best-effort detection; never block startup.
+    }
+  };
+
   return server;
 }
