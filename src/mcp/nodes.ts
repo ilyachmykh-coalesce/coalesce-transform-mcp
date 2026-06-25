@@ -45,6 +45,37 @@ import {
 } from "../coalesce/types.js";
 import { defineSimpleTool, defineDestructiveTool, extractEntityName } from "./tool-helpers.js";
 
+/**
+ * Default page sizes for the list tools when the caller omits `limit`. These
+ * keep a single page small enough to return inline as text rather than tripping
+ * the auto-cache/resource-link threshold — important for clients that don't read
+ * MCP resource links and cap tool results (e.g. Snowflake Cortex Code, ~50KB).
+ * `detail: true` payloads are far heavier per node, so they default smaller.
+ * Callers can always pass an explicit `limit`, and follow the API's `next`
+ * cursor (with the same orderBy) to page further.
+ */
+export const DEFAULT_LIST_PAGE_SIZE = 100;
+export const DEFAULT_LIST_PAGE_SIZE_DETAIL = 25;
+
+/**
+ * Wrap a list API function so that, when the caller supplies no `limit`, a
+ * conservative default page size is injected (smaller when `detail` is true).
+ * This bounds the FIRST page so it fits the inline budget instead of returning
+ * the API's larger default page (which can exceed a resource-less client's cap).
+ */
+export function withDefaultListLimit<T>(
+  apiFunc: (client: CoalesceClient, params: T) => Promise<unknown>
+): (client: CoalesceClient, params: T) => Promise<unknown> {
+  return (client, params) => {
+    const p = params as T & { limit?: number; detail?: boolean };
+    if (p.limit === undefined || p.limit === null) {
+      const limit = p.detail === true ? DEFAULT_LIST_PAGE_SIZE_DETAIL : DEFAULT_LIST_PAGE_SIZE;
+      return apiFunc(client, { ...(params as object), limit } as T);
+    }
+    return apiFunc(client, params);
+  };
+}
+
 export function defineNodeTools(
   server: McpServer,
   client: CoalesceClient
@@ -53,24 +84,24 @@ export function defineNodeTools(
   defineSimpleTool(client, "list_environment_nodes", {
     title: "List Environment Nodes",
     description:
-      "List all nodes deployed in a Coalesce environment.\n\nArgs:\n  - environmentID (string, required): The environment ID\n  - detail (boolean, optional): Include full node details\n  - limit, startingFrom, orderBy, orderByDirection: Pagination\n\nReturns:\n  { data: Node[], next?: string, total?: number }",
+      "List nodes deployed in a Coalesce environment. Returns ONE page (default 100 nodes, or 25 when detail=true). For more, call again with startingFrom set to the returned `next` value and the same orderBy. When you know the node, prefer get_environment_node by ID rather than paging the whole environment.\n\nArgs:\n  - environmentID (string, required): The environment ID\n  - detail (boolean, optional): Include full node details\n  - limit, startingFrom, orderBy, orderByDirection: Pagination (limit defaults to 100, or 25 when detail=true)\n\nReturns:\n  { data: Node[], next?: string, total?: number }",
     inputSchema: PaginationParams.extend({
       environmentID: z.string().min(1, "environmentID must not be empty").describe("The environment ID"),
       detail: z.boolean().optional().describe("Include full node details in response"),
     }),
     annotations: READ_ONLY_ANNOTATIONS,
-  }, listEnvironmentNodes),
+  }, withDefaultListLimit(listEnvironmentNodes)),
 
   defineSimpleTool(client, "list_workspace_nodes", {
     title: "List Workspace Nodes",
     description:
-      "List all nodes in a Coalesce workspace. Use list_workspaces to find workspace IDs.\n\nArgs:\n  - workspaceID (string, required): The workspace ID\n  - detail (boolean, optional): Include full node details\n  - limit, startingFrom, orderBy, orderByDirection: Pagination\n\nReturns:\n  { data: Node[], next?: string, total?: number }",
+      "List nodes in a Coalesce workspace (use list_workspaces to find workspace IDs). Returns ONE page (default 100 nodes, or 25 when detail=true). For more, call again with startingFrom set to the returned `next` value and the same orderBy.\n\nFor targeted work, PREFER search_workspace_content (find by name/SQL/column) or get_workspace_node by ID, and analyze_workspace_patterns for a whole-workspace profile. Do not page through the entire workspace unless the user explicitly wants a full inventory.\n\nArgs:\n  - workspaceID (string, required): The workspace ID\n  - detail (boolean, optional): Include full node details\n  - limit, startingFrom, orderBy, orderByDirection: Pagination (limit defaults to 100, or 25 when detail=true)\n\nReturns:\n  { data: Node[], next?: string, total?: number }",
     inputSchema: PaginationParams.extend({
       workspaceID: z.string().min(1, "workspaceID must not be empty").describe("The workspace ID"),
       detail: z.boolean().optional().describe("Include full node details in response"),
     }),
     annotations: READ_ONLY_ANNOTATIONS,
-  }, listWorkspaceNodes),
+  }, withDefaultListLimit(listWorkspaceNodes)),
 
   defineSimpleTool(client, "get_environment_node", {
     title: "Get Environment Node",
@@ -400,7 +431,7 @@ export function defineNodeTools(
     {
       title: "Analyze Workspace Patterns",
       description:
-        "Analyze workspace node patterns to detect package adoption, pipeline layers, data modeling methodology, and generate recommendations.\n\nThis tool examines existing workspace nodes to understand conventions before creating new nodes. Results are returned as a workspace profile summary. If you want a reusable local snapshot instead of inline data, use cache_workspace_nodes.\n\nArgs:\n  - workspaceID (string, required): The workspace ID to analyze\n\nReturns:\n  Workspace profile with package adoption, pipeline layers, naming conventions, and recommendations.",
+        "Analyze workspace node patterns to detect package adoption, pipeline layers, data modeling methodology, and generate recommendations.\n\nThis performs a whole-workspace scan (summary-level, all nodes) and returns a compact profile. Use it for profiling/overview tasks, NOT for finding a specific node — for that use search_workspace_content or get_workspace_node. If you want a reusable local snapshot of full node bodies, use cache_workspace_nodes (an explicit full pull).\n\nArgs:\n  - workspaceID (string, required): The workspace ID to analyze\n\nReturns:\n  Workspace profile with package adoption, pipeline layers, naming conventions, and recommendations.",
       inputSchema: z.object({
         workspaceID: z.string().min(1, "workspaceID must not be empty").describe("The workspace ID to analyze"),
       }),

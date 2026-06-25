@@ -157,7 +157,7 @@ export function registerPrompts(server: McpServer): void {
             type: "text",
             text:
               "To audit a workspace comprehensively, follow this sequence:\n" +
-              "1. Discover the workspace: list_workspaces → list_workspace_nodes (cache with cache_workspace_nodes for large workspaces)\n" +
+              "1. Discover the workspace: list_workspaces → analyze_workspace_patterns for a profile; use search_workspace_content to locate specific nodes. Only run cache_workspace_nodes if a full inventory is explicitly needed.\n" +
               "2. Profile structure: analyze_workspace_patterns for node counts, types, subgraphs, and methodology detection\n" +
               "3. Review pipeline quality: review_pipeline to check structural issues, naming, and optimization opportunities\n" +
               "4. Audit documentation: audit_documentation_coverage for documentation coverage statistics and specific gaps\n" +

@@ -88,13 +88,16 @@ TOOL CATEGORIES:
 
 Discovery (start here for any task):
   list_workspaces, list_environments, list_projects — resolve IDs before any operation
-  list_workspace_nodes, list_environment_nodes — browse node inventories
-  get_workspace_node, get_environment_node — full node detail by ID
-  analyze_workspace_patterns — compact workspace profile for large workspaces
+  search_workspace_content — PREFERRED first step to find specific nodes by name, SQL, column, or description
+  get_workspace_node, get_environment_node — full node detail when you already have the ID
+  list_workspace_nodes, list_environment_nodes — paginated browsing only; returns ONE page (follow the next cursor for more)
+  analyze_workspace_patterns — compact whole-workspace profile (scans all nodes; use for overview, not per-node lookups)
+  get_upstream_nodes, get_downstream_nodes — scope to a node's lineage
   list_environment_jobs — resolve job IDs for runs
   find_jobs_by_name — fuzzy-match environment jobs by name and return each match with its recent runs
   get_job_run_details_by_name — fuzzy-match one environment job by name and return its latest run details + results
   list_job_nodes — resolve a job's include/exclude selectors into concrete workspace nodes, grouped by subgraph
+  SCOPING RULE: On a large workspace (1000+ nodes), do NOT enumerate or cache the whole workspace. Locate the nodes you need via search / get / lineage / job scoping. Only page through every node or run cache_workspace_nodes when the user explicitly asks for a full inventory.
 
 Pipeline building (always plan first):
   plan_pipeline → create_pipeline_from_plan or create_pipeline_from_sql
@@ -133,9 +136,10 @@ Lineage:
   audit_documentation_coverage — scan workspace nodes and columns for missing descriptions, report coverage stats
   NOTE: First lineage call per workspace is slow (builds full cache).
 
-Caching (for large datasets):
+Caching (for large datasets — explicit full pulls):
   cache_workspace_nodes, cache_environment_nodes, cache_runs, cache_org_users
   Results returned as coalesce://cache/... resource URIs — read the resource, not inline JSON.
+  Run these ONLY when the user explicitly wants the full dataset cached. For targeted work use scoped discovery (search / get / lineage) instead. Clients that do not support MCP resources (e.g. Snowflake Cortex Code) cannot read the returned resource link.
 
 Users and admin:
   list_org_users — user discovery

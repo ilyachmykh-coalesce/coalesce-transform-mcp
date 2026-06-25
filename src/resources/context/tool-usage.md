@@ -33,8 +33,10 @@
 
 ### Large Workspace Analysis
 
-- `analyze_workspace_patterns` for a compact workspace profile (naming, packages, methodology conventions)
-- `cache_workspace_nodes` when the full payload should be written to `coalesce_transform_mcp_data_cache/workspace-<id>/nodes/` for reuse
+- **Scoped-first:** to find or work on specific nodes, use `search_workspace_content` (by name/SQL/column), `list_job_nodes`, or `get_upstream_nodes` / `get_downstream_nodes`. Avoid enumerating or caching the whole workspace.
+- `list_workspace_nodes` returns one page at a time (default 100, or 25 with `detail`); page with `startingFrom` only when you genuinely need to walk the inventory.
+- `analyze_workspace_patterns` for a compact workspace profile (naming, packages, methodology conventions) — a whole-workspace summary scan; use for overview, not per-node lookups
+- `cache_workspace_nodes` is an explicit full snapshot — only when the user wants the entire workspace written to `coalesce_transform_mcp_data_cache/workspace-<id>/nodes/` for reuse
 - For architecture guidance, see `coalesce://context/data-engineering-principles`
 
 ## Mandatory: Plan Before Creating Nodes
